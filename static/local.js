@@ -19,7 +19,9 @@ const TJS_URL = window.TJS_URL ||
   `https://cdn.jsdelivr.net/npm/@huggingface/transformers@${TJS_VERSION}/dist/transformers.min.js`;
 const DEPTH_MODEL = "onnx-community/depth-anything-v2-small";
 const MATTE_MODEL = "Xenova/modnet";
-const MAX_SIDE = 3072;          // working photo size (iPhone 12 Pro: 4032 -> 3072)
+// Working photo size. Phones get less (Safari's per-tab memory is tight).
+const IS_PHONE = /iPhone|iPad|Android/.test(navigator.userAgent);
+const MAX_SIDE = IS_PHONE ? 2048 : 3072;
 const DEPTH_SIDE = 1024;        // depth texture long side (guided-upsampled)
 const FF_DIAG = Math.hypot(36, 24);
 
@@ -36,9 +38,14 @@ async function lib() {
   return tjs;
 }
 
+// WebGPU only when the GPU can run the fp16 model (shader-f16); older
+// iPhones (A14 and earlier) fall back to the CPU (WASM, int8 model).
+let forceWasm = false;
 async function device() {
+  if (forceWasm) return "wasm";
   try {
-    if (navigator.gpu && (await navigator.gpu.requestAdapter())) return "webgpu";
+    const ad = navigator.gpu && (await navigator.gpu.requestAdapter());
+    if (ad && ad.features && ad.features.has("shader-f16")) return "webgpu";
   } catch { /* fall through */ }
   return "wasm";
 }
@@ -255,10 +262,36 @@ function toHalf(x) {
 // ------------------------------------------------------------------ main
 
 export async function analyze(file, progress = () => {}) {
+  try {
+    return await analyzeOnce(file, progress);
+  } catch (err) {
+    if (forceWasm) throw err;
+    // A GPU path that fails (driver, memory, unsupported op): retry on CPU.
+    console.warn("[local] retrying on CPU:", err);
+    forceWasm = true;
+    depthModel = null;
+    matteModel = null;
+    progress("GPUで失敗したためCPUで再試行中", 0);
+    return analyzeOnce(file, progress);
+  }
+}
+
+async function analyzeOnce(file, progress) {
   const t0 = performance.now();
   const buf = await file.arrayBuffer();
   const exif = readExif(buf);
-  let bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+  let bmp;
+  try {
+    bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+  } catch {
+    // Older Safari: decode through an <img> (which applies EXIF rotation).
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    bmp = img;
+    bmp.close = () => URL.revokeObjectURL(url);
+  }
   const k = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
   const W = Math.round(bmp.width * k), H = Math.round(bmp.height * k);
   const photo = canvasOf(W, H);

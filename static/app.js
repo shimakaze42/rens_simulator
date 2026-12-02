@@ -1436,6 +1436,20 @@ void main() {
 
   function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+  // Errors stay on screen (with the stage that failed) until tapped, so they
+  // can be read and screenshotted on a phone.
+  function showError(err) {
+    const stage = $("overlaySub").textContent;
+    overlay(true, "処理できませんでした（タップで閉じる）",
+      `${String((err && err.message) || err)}\n— 段階: ${stage}\n— ${navigator.userAgent}`, 100);
+    $("overlaySub").style.whiteSpace = "pre-wrap";
+    $("overlaySub").style.wordBreak = "break-all";
+    const close = () => { overlay(false); $("overlay").removeEventListener("click", close); };
+    setTimeout(() => $("overlay").addEventListener("click", close), 300);
+  }
+  window.addEventListener("error", (e) => { if (S.busy || !S.meta) showError(e.error || e.message); });
+  window.addEventListener("unhandledrejection", (e) => { if (S.busy) showError(e.reason); });
+
   async function openFile(file) {
     if (S.busy) return;
     S.busy = true;
@@ -1526,8 +1540,7 @@ void main() {
       overlay(false);
     } catch (err) {
       console.error(err);
-      overlay(true, "Could not process that photo", String(err.message || err), 100);
-      setTimeout(() => overlay(false), 5200);
+      showError(err);
     } finally {
       clearInterval(tick);
       S.busy = false;
