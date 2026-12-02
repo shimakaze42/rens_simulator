@@ -56,7 +56,7 @@
     blur: 1,
     highlight: 0.5,
     lensMM: 50,
-    crop: true,
+    crop: false,
     // Lens character. 1.0 on vig/falloff = the measured Noctilux-M 50/0.95.
     ch: Object.assign({}, NOCTILUX),
     format: "jpeg",
@@ -1013,8 +1013,15 @@ void main() {
     glError(gl, "photo upload");
 
     gl.bindTexture(gl.TEXTURE_2D, S.tex.depth);
-    const half = resizeDepthHalf(depthRaw, meta.width, meta.height, targetW, targetH);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, targetW, targetH, 0, gl.RED, gl.HALF_FLOAT, half);
+    if (meta.depth_w) {
+      // On-device depth comes at its own (smaller) size; the shader samples
+      // it by uv with bilinear filtering.
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, meta.depth_w, meta.depth_h, 0, gl.RED,
+        gl.HALF_FLOAT, new Uint16Array(depthRaw));
+    } else {
+      const half = resizeDepthHalf(depthRaw, meta.width, meta.height, targetW, targetH);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, targetW, targetH, 0, gl.RED, gl.HALF_FLOAT, half);
+    }
     glError(gl, "depth upload");
 
     S.texSize = [targetW, targetH];
@@ -1441,6 +1448,18 @@ void main() {
     }, 220);
 
     try {
+      let meta, bmp, depthBuf, matteBmp;
+      if (!(await hasServer())) {
+        // Static hosting (e.g. a free Hugging Face Static Space): analyse
+        // the photo on this device.
+        $("overlayTitle").textContent = "解析中";
+        const mod = window.LocalPipeline || (await import("./local.js"), window.LocalPipeline);
+        const r = await mod.analyze(file, (label, p) => {
+          $("overlaySub").textContent = label;
+          if (p !== undefined) { bar = Math.max(bar, 12 + 80 * p); $("overlayBar").style.width = `${bar}%`; }
+        });
+        meta = r.meta; bmp = r.photo; depthBuf = r.depth; matteBmp = r.matte;
+      } else {
       // Warm the model first: the first run may still be downloading 3.5 GB.
       await warmup();
       $("overlaySub").textContent = "Running H+ on the GPU";
@@ -1455,19 +1474,20 @@ void main() {
         window.__pendingDepth = null;
       }
       const res = await fetch("/api/analyze", { method: "POST", body: fd });
-      const meta = await res.json();
+      meta = await res.json();
       if (!res.ok || meta.error) throw new Error(meta.error || `HTTP ${res.status}`);
-      S.meta = meta;
 
       $("overlayTitle").textContent = "Loading depth";
       $("overlaySub").textContent = `${meta.width} × ${meta.height} px`;
-      const [bmp, depthBuf, matteBmp] = await Promise.all([
+      [bmp, depthBuf, matteBmp] = await Promise.all([
         fetch(meta.image_url).then((r) => r.blob()).then((b) => createImageBitmap(b)),
         fetch(meta.depth_url).then((r) => r.arrayBuffer()),
         meta.matte_url
           ? fetch(meta.matte_url).then((r) => r.blob()).then((b) => createImageBitmap(b))
           : Promise.resolve(null),
       ]);
+      }
+      S.meta = meta;
       uploadMatte(matteBmp);
       if (S.bitmap && S.bitmap.close) S.bitmap.close();
       uploadTextures(bmp, depthBuf, meta);
@@ -1515,14 +1535,15 @@ void main() {
   function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
 
   function prepareDepthLow(u16, meta) {
-    const lowW = Math.min(640, meta.width);
-    const lowH = Math.max(1, Math.round((meta.height / meta.width) * lowW));
+    const DW = meta.depth_w || meta.width, DH = meta.depth_h || meta.height;
+    const lowW = Math.min(640, DW);
+    const lowH = Math.max(1, Math.round((DH / DW) * lowW));
     const out = new Float32Array(lowW * lowH);
     for (let y = 0; y < lowH; y++) {
-      const sy = Math.min(meta.height - 1, Math.floor((y + 0.5) * meta.height / lowH));
+      const sy = Math.min(DH - 1, Math.floor((y + 0.5) * DH / lowH));
       for (let x = 0; x < lowW; x++) {
-        const sx = Math.min(meta.width - 1, Math.floor((x + 0.5) * meta.width / lowW));
-        const dv = halfToFloat(u16[sy * meta.width + sx]);
+        const sx = Math.min(DW - 1, Math.floor((x + 0.5) * DW / lowW));
+        const dv = halfToFloat(u16[sy * DW + sx]);
         out[y * lowW + x] = dv > 1e-6 ? 1.0 / dv : 1e6;  // sky -> huge, filtered out
       }
     }
@@ -1883,7 +1904,7 @@ void main() {
     if (name === "noctilux") {
       S.ch = Object.assign({}, NOCTILUX);
       S.lensMM = 50;
-      S.crop = true;
+      S.crop = false;
       S.fstopIdx = 0; // f/0.95
       S.highlight = 0.5;
       if (S.meta) rebuildLinear();
@@ -1936,7 +1957,25 @@ void main() {
     return warmupPromise;
   }
 
+  // Is there an analysis server behind this page? (No on static hosting.)
+  let serverPromise = null;
+  function hasServer() {
+    if (window.FORCE_LOCAL) return Promise.resolve(false);
+    if (!serverPromise) {
+      serverPromise = fetch("/api/status", { cache: "no-store" })
+        .then((r) => r.ok && (r.headers.get("content-type") || "").includes("json"))
+        .catch(() => false);
+    }
+    return serverPromise;
+  }
+
   async function statusProbe() {
+    if (!(await hasServer())) {
+      $("modelBadge").textContent = "端末内で処理";
+      $("gpuBadge").textContent = navigator.gpu ? "WebGPU" : "WASM";
+      $("gpuBadge").className = "badge ok";
+      return;
+    }
     try {
       const s = await fetch("/api/status").then((r) => r.json());
       if (s.model && $("modelBadge")) $("modelBadge").textContent = s.model;

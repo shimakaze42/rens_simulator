@@ -50,6 +50,13 @@ node tools/render_cli.js photo.jpg out.jpg --focus 0.5,0.4 --crop 0
 - `--preset neutral`：レンズの癖を全部オフにする
 - `--set glow=1.5`：スライダーの値を個別に上書きする
 
+### iPhone だけで使う（端末内処理版）
+
+サーバーが無いページ（Hugging Face の Static Space など）として開くと、`static/local.js` が深度推定（Depth Anything V2 Small）と人物の切り抜き（MODNet）をブラウザ内で実行します。写真は外部に送られません。
+
+- 公開先：https://huggingface.co/spaces/Shimakaze42/rens_simulator（非公開）
+- Depth Anything は距離を相対値でしか出さないため、被写体の距離を仮定してボケの大きさを決めています（人物がいれば1.4m、いなければ4m）。強さは「Blur strength」で調整します。
+
 ### Docker / Hugging Face Spaces
 
 `Dockerfile` は Hugging Face Spaces（Docker SDK、無料の CPU basic）でそのまま動きます。ポートは 7860 です。
