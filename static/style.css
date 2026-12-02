@@ -545,3 +545,34 @@ input[type="range"]:disabled { opacity: .35; cursor: default; }
   .panel { border-left: 0; border-top: 1px solid var(--line-soft); max-height: 46vh; }
   .badge.ghost { display: none; }
 }
+
+/* ------------------------------------------------------------- phone layout */
+/* Photo on top, controls in a scrollable sheet below, big touch targets.
+   Uses the dynamic viewport so Safari's toolbars do not cover the sheet. */
+@media (max-width: 760px) {
+  html, body { height: 100dvh; overflow: hidden; }
+  body { grid-template-rows: 48px minmax(0, 1fr); }
+  .topbar { padding: 0 10px; gap: 8px; }
+  .brand-sub, .badges { display: none; }
+  .brand-title { font-size: 13px; }
+  #openBtn { padding: 8px 14px; font-size: 14px; }
+  main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 58fr) minmax(0, 42fr); }
+  .stage { padding: 0; }
+  #view { touch-action: manipulation; }
+  .hud-bl, .hud-br, .hud-tl { display: none; }
+  .hud-tr { top: 8px; right: 8px; }
+  .hud-tr .chip { padding: 6px 10px; font-size: 12px; }
+  .panel { border-left: 0; border-top: 1px solid var(--line-soft); max-height: none; }
+  .panel-scroll { -webkit-overflow-scrolling: touch; padding-bottom: 4px; }
+  .group { padding: 12px 14px; }
+  .stops button, .btn.small { min-height: 38px; font-size: 13px; }
+  input[type="range"] { height: 34px; }
+  input[type="range"]::-webkit-slider-thumb { width: 24px; height: 24px; }
+  #depthGroup { display: none; }
+  .panel-footer { padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); }
+  .footer-row { display: none; }
+  #exportBtn { min-height: 46px; font-size: 15px; }
+  #exportHint { display: none; }
+  .empty h2 { font-size: 18px; }
+  .empty p { font-size: 13px; }
+}

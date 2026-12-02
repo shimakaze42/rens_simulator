@@ -96,7 +96,7 @@ def refine_depth(inv: np.ndarray, image: np.ndarray, uv: tuple[float, float] | N
     """
     import cv2
 
-    info: dict = {}
+    info: dict = {"matte": None}
     if uv is None:
         info["skipped"] = "no subject point"
         return inv, info
@@ -136,6 +136,9 @@ def refine_depth(inv: np.ndarray, image: np.ndarray, uv: tuple[float, float] | N
     rebuilt = wgt * subj[0, 0].numpy() + (1 - wgt) * bg[0, 0].numpy()
     out = np.where(outer & ~inner, rebuilt, inv).astype(np.float32)
     info["alpha_mean_in_band"] = float(alpha[outer & ~inner].mean())
+    # The subject layer (1 inside, hair-level alpha on the outline). The
+    # renderer shows the untouched photo there wherever it is in focus.
+    info["matte"] = alpha.astype(np.float32)
     return out, info
 
 

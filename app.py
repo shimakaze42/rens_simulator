@@ -334,6 +334,7 @@ def estimate(image_path: Path, side: int) -> dict:
             print(f"[edges] refinement skipped: {exc}")
             edge_info = {"error": str(exc)}
     edge_info["seconds"] = round(time.time() - t2, 2)
+    matte = edge_info.pop("matte", None)
 
     # Metres are only for the UI range/percentiles; the stored texture is 1/z.
     depth_full = disparity_to_metres(inv_full)
@@ -345,6 +346,7 @@ def estimate(image_path: Path, side: int) -> dict:
     return {
         "image": image,
         "depth": inv_full,
+        "matte": matte,
         "depth_encoding": "disparity_m",
         "width": w,
         "height": h,
@@ -440,7 +442,7 @@ def analyze_with_depth(raw: bytes, depth_raw: bytes, filename: str,
 
 
 def analyze_bytes(raw: bytes, filename: str) -> dict:
-    job_id = hashlib.sha1(raw + b"|v7-subject").hexdigest()[:16]
+    job_id = hashlib.sha1(raw + b"|v8-matte").hexdigest()[:16]
     photo, depth_file, meta_file = job_paths(job_id)
     with GLOBAL_LOCK:
         if meta_file.exists() and photo.exists() and depth_file.exists():
@@ -460,14 +462,18 @@ def analyze_bytes(raw: bytes, filename: str) -> dict:
             t0 = time.time()
             result = estimate(tmp, DEFAULT_SIDE)
             total = time.time() - t0
-            meta = {k: v for k, v in result.items() if k not in ("image", "depth")}
+            meta = {k: v for k, v in result.items() if k not in ("image", "depth", "matte")}
             meta.update(
                 id=job_id,
                 filename=filename,
                 total_seconds=round(total, 2),
                 image_url=f"/api/jobs/{job_id}/image",
                 depth_url=f"/api/jobs/{job_id}/depth",
+                matte_url=f"/api/jobs/{job_id}/matte" if result["matte"] is not None else None,
             )
+            if result["matte"] is not None:
+                Image.fromarray((result["matte"] * 255 + 0.5).astype(np.uint8)).save(
+                    photo.parent / "matte.png", compress_level=1)
             Image.fromarray(result["image"]).save(photo, format="PNG", compress_level=1)
             result["depth"].astype(np.float16).tofile(depth_file)
             meta_file.write_text(json.dumps(meta))
@@ -537,6 +543,15 @@ def job_depth(job_id: str):
         media_type="application/octet-stream",
         headers={"Cache-Control": "max-age=3600"},
     )
+
+
+@app.get("/api/jobs/{job_id}/matte")
+def job_matte(job_id: str):
+    d = job_dir(job_id)
+    path = d / "matte.png" if d else None
+    if not path or not path.exists():
+        return JSONResponse({"error": "no matte"}, status_code=404)
+    return FileResponse(path, media_type="image/png")
 
 
 @app.get("/api/jobs/{job_id}/meta")

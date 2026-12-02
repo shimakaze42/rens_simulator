@@ -12,7 +12,9 @@
 
   const FSTOPS = [0.95, 1.0, 1.1, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.5, 2.8, 3.2, 3.5, 4.0, 4.5, 5.0,
     5.6, 6.3, 7.1, 8.0, 9.0, 10, 11, 13, 14, 16, 18, 20, 22];
-  const PREVIEW_TAPS = 96;
+  // Phones: fewer taps while dragging sliders, smaller export (memory).
+  const IS_PHONE = matchMedia("(max-width: 760px)").matches || /iPhone|Android/.test(navigator.userAgent);
+  const PREVIEW_TAPS = IS_PHONE ? 48 : 96;
   const EXPORT_TAPS = 192;
   const MAX_WORK_PIXELS = 6_000_000;
   const MAX_WORK_SIDE = 8192;
@@ -75,7 +77,7 @@
     linearOK: false,
     colorFloat: false,
     maxExport: 8192,
-    tex: { photo: null, depth: null, linear: null },
+    tex: { photo: null, depth: null, linear: null, matte: null },
     targets: null,
     dirty: false,
     busy: false,
@@ -194,6 +196,7 @@ uniform float u_glowLod;
 uniform float u_sharpLod;
 uniform sampler2D u_near;   // dilated foreground reach / u_maxblur
 uniform sampler2D u_orig;   // the photo as shot (sRGB, <= 1), for halo/detail
+uniform sampler2D u_matte;  // subject layer from the server (1 = subject)
 
 const int MAXTAPS = 192;
 const float GOLDEN = 2.399963229728653;
@@ -351,6 +354,7 @@ void main() {
   float rmax = max(rad.r, max(rad.g, rad.b));
 
   vec3 col = min(base, vec3(1.0));
+  vec3 nw = vec3(0.0);   // foreground coverage gathered below
   // The reach map was rendered into an FBO whose rows already run in output
   // uv order (see NEAR_FRAG), so it is sampled with v_uv as is.
   float nearReach = texture(u_near, v_uv).r * u_maxblur;
@@ -366,7 +370,6 @@ void main() {
     float R = max(rmax, nearReach) * st;
     float tapArea = PI * R * R / float(u_taps);
     vec3 nsum = vec3(0.0);
-    vec3 nw = vec3(0.0);
     float spacing = R * sqrt(PI / float(u_taps));
     // Pre-filter each tap over (slightly more than) its own share of the
     // disc, so a point light is always caught by some tap: no aliasing rings.
@@ -418,31 +421,38 @@ void main() {
     col = mix(behind, nsum / max(nw, vec3(1e-4)), alpha);
   }
 
-  // In-focus rendering: micro-contrast up, plus the faint spherical
-  // aberration halo around bright points that a fast lens has wide open.
-  float inFocus = 1.0 - smoothstep(0.6, 2.5, rmax);
-  // Recovered highlights (> 1) are energy for the bokeh, not detail: limit
-  // sharpening and the halo to the displayable range so in-focus glints
-  // (snow, fabric) do not turn into glitter.
-  vec3 detail = origLinear(uvS, 0.0) - origLinear(uvS, u_sharpLod);
-  col += u_sharp * detail * inFocus;
-  // Spherical-aberration halo: a fraction of every bright point's energy
-  // lands in a wide, faint skirt around it. Two scales (tight + wide) because
-  // the SA skirt of an f/0.95 lens has a long tail. Applied everywhere, so
-  // backlit out-of-focus areas glow as well (veiling glare).
+  // ---- Two layers: the in-focus subject and everything else -------------
+  // A real lens does nothing to what is in focus except a faint veil. So the
+  // subject layer (the matte from the server, hair-level edges) is the photo
+  // as shot wherever its own blur would be under a few pixels. A slightly
+  // defocused hand or watch inside the subject is NOT run through the bokeh
+  // gather (which is where specular glints picked up a plastic sheen).
+  float matte = texture(u_matte, uvS).r;
+  float sharpZone = 1.0 - smoothstep(0.6, 2.5, rmax);          // truly in focus
+  float subjZone = matte * (1.0 - smoothstep(3.0, 8.0, rmax));  // subject, near focus
+  float layer = max(sharpZone, subjZone);
+  // Foreground bokeh still passes in front of the subject.
+  float nearCover = 0.0;
+  if (max(rmax, nearReach) >= 0.55) nearCover = clamp(max(nw.r, max(nw.g, nw.b)), 0.0, 1.0);
+  // Calm resolution: luminance-only unsharp mask at ~2 px, soft-limited so
+  // speculars, zips and watch bands cannot ring or sparkle.
+  vec3 o0 = origLinear(uvS, 0.0);
+  float lum0 = dot(o0, vec3(0.2126, 0.7152, 0.0722));
+  float lumB = dot(origLinear(uvS, u_sharpLod), vec3(0.2126, 0.7152, 0.0722));
+  float dl = lum0 - lumB;
+  float lim = 0.04 + 0.15 * lumB;
+  dl = lim * dl / (lim + abs(dl));
+  vec3 crisp = o0 * (1.0 + u_sharp * dl / max(lum0, 1e-3));
+  col = mix(col, crisp, layer * (1.0 - nearCover));
+
+  // Spherical-aberration light: in the defocused field a clamped veil makes
+  // backlit areas glow; in focus only a faint, wide skirt from bright light
+  // sources (never from a watch face or a white collar).
   float a = 0.95 / max(u_fstop, 0.95);
-  // The halo belongs to IN-FOCUS points: an out-of-focus point already has
-  // all its energy spread over its disc. For the defocused field only a
-  // clamped (non-point-source) veil is added, which is what makes backlit
-  // out-of-focus areas glow.
-  vec3 s1 = origLinear(uvS, u_glowLod);
   vec3 s2 = origLinear(uvS, u_glowLod + 2.0);
-  // In focus, only genuinely bright light sources bloom: a lit watch face or
-  // a white shirt (near clip but not a light) stays crisp. The threshold sits
-  // close to the clip point and the tight term is weak.
-  vec3 hFocus = 0.25 * max(s1 - 0.70, 0.0) + 0.8 * max(s2 - 0.55, 0.0);
+  vec3 hFocus = 0.6 * max(s2 - 0.70, 0.0);
   vec3 hVeil = 0.8 * max(min(s2, vec3(1.0)) - 0.40, 0.0);
-  col += u_glow * a * a * a * mix(hVeil, hFocus, inFocus) * vec3(1.0, 0.82, 1.06);
+  col += u_glow * a * a * a * mix(hVeil, hFocus, layer) * vec3(1.0, 0.82, 1.06);
 
   // Light falloff, measured: 3.5 / 2.5 / 1.8 / 1.2 / 0.6 / 0.4 EV.
   // Piecewise-linear in stops between the measured points.
@@ -812,7 +822,7 @@ void main() {
       `u_dnear`, `u_dfar`, `u_mode`, `u_linear`, `u_taps`, `u_res`,
       `u_cropOff`, `u_cropScale`, `u_srcPerOut`, `u_vig`, `u_falloff`, `u_curv`,
       `u_astig`, `u_saBack`, `u_saFront`, `u_loca`, `u_glow`, `u_sharp`,
-      `u_feather`, `u_exposure`, `u_glowLod`, `u_sharpLod`, `u_near`, `u_orig`,
+      `u_feather`, `u_exposure`, `u_glowLod`, `u_sharpLod`, `u_near`, `u_orig`, `u_matte`,
     ]);
     S.locLayer = uniformLocations(gl, S.progLayer, [
       `u_photo`, `u_depth`, `u_fpxNative`, `u_fmm`, `u_fstop`, `u_focus`,
@@ -832,7 +842,7 @@ void main() {
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    for (const key of ["photo", "depth", "linear"]) {
+    for (const key of ["photo", "depth", "linear", "matte"]) {
       const t = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, t);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -972,6 +982,20 @@ void main() {
       }
     }
     return out;
+  }
+
+  // Subject layer; a 1x1 black texture when the server found no subject.
+  function uploadMatte(bmp) {
+    const gl = S.gl;
+    gl.bindTexture(gl.TEXTURE_2D, S.tex.matte);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    if (bmp) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+      if (bmp.close) bmp.close();
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+        new Uint8Array([0, 0, 0, 255]));
+    }
   }
 
   function uploadTextures(bitmap, depthRaw, meta) {
@@ -1235,6 +1259,9 @@ void main() {
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, S.tex.photo);
     gl.uniform1i(S.locFinal.u_orig, 3);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, S.tex.matte);
+    gl.uniform1i(S.locFinal.u_matte, 4);
 
     const fmm = effFocal();
     gl.uniform1f(S.locFinal.u_fpxNative, m.f_px);
@@ -1443,10 +1470,14 @@ void main() {
 
       $("overlayTitle").textContent = "Loading depth";
       $("overlaySub").textContent = `${meta.width} × ${meta.height} px`;
-      const [bmp, depthBuf] = await Promise.all([
+      const [bmp, depthBuf, matteBmp] = await Promise.all([
         fetch(meta.image_url).then((r) => r.blob()).then((b) => createImageBitmap(b)),
         fetch(meta.depth_url).then((r) => r.arrayBuffer()),
+        meta.matte_url
+          ? fetch(meta.matte_url).then((r) => r.blob()).then((b) => createImageBitmap(b))
+          : Promise.resolve(null),
       ]);
+      uploadMatte(matteBmp);
       if (S.bitmap && S.bitmap.close) S.bitmap.close();
       uploadTextures(bmp, depthBuf, meta);
       if (bmp.close) bmp.close();   // texture owns the pixels now
@@ -1572,7 +1603,8 @@ void main() {
     const canvas = $("view");
     const meta = S.meta;
     const cs = cropScale();
-    const k = Math.min(1, S.maxExport / Math.max(meta.width * cs, meta.height * cs));
+    const maxSide = IS_PHONE ? Math.min(S.maxExport, 4096) : S.maxExport;
+    const k = Math.min(1, maxSide / Math.max(meta.width * cs, meta.height * cs));
     const w = Math.round(meta.width * cs * k);
     const h = Math.round(meta.height * cs * k);
 
@@ -1595,7 +1627,13 @@ void main() {
     overlay(false);
 
     if (!blob) throw new Error("The browser could not encode the image.");
-    download(blob, `${baseName()}_${tag}.${ext}`);
+    const name = `${baseName()}_${tag}.${ext}`;
+    // On a phone, the share sheet is how a picture gets into Photos.
+    const file = new File([blob], name, { type: blob.type });
+    if (IS_PHONE && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === "AbortError") return; }
+    }
+    download(blob, name);
   }
 
   async function exportPhoto() {
