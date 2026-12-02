@@ -410,6 +410,14 @@ async function analyzeOnce(file, progress) {
     matteBmp = await createImageBitmap(mc);
   }
   const photoBmp = await createImageBitmap(photo);
+  if (IS_PHONE) {
+    // Give the model memory back before the renderer needs the GPU; the
+    // weights stay in the browser cache, so the next photo reloads quickly.
+    try { await depthModel.model.dispose(); } catch { /* ignore */ }
+    try { await matteModel.model.dispose(); } catch { /* ignore */ }
+    depthModel = null;
+    matteModel = null;
+  }
   const seconds = (performance.now() - t0) / 1000;
 
   const meta = {

@@ -14,8 +14,9 @@
     5.6, 6.3, 7.1, 8.0, 9.0, 10, 11, 13, 14, 16, 18, 20, 22];
   // Phones: fewer taps while dragging sliders, smaller export (memory).
   const IS_PHONE = matchMedia("(max-width: 760px)").matches || /iPhone|Android/.test(navigator.userAgent);
-  const PREVIEW_TAPS = IS_PHONE ? 48 : 96;
+  const PREVIEW_TAPS = IS_PHONE ? 32 : 96;
   const EXPORT_TAPS = 192;
+  const EXPORT_TAPS_PHONE = 96;
   const MAX_WORK_PIXELS = 6_000_000;
   const MAX_WORK_SIDE = 8192;
   const COC_LIMIT = 0.03; // 30 µm, the full-frame circle of confusion
@@ -781,6 +782,28 @@ void main() {
     console.error(msg);
   }
 
+  // GPU reset (webglcontextlost): keep the page alive, then rebuild every GL
+  // object and re-upload the photo, depth and matte once the context returns.
+  function watchContext() {
+    const canvas = $("view");
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      overlay(true, "GPU を復帰しています", "少し待ってください", 50);
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      try {
+        S.targets = null;
+        initGL();
+        if (S.src) {
+          uploadMatte(S.src.matte);
+          uploadTextures(S.src.bmp, S.src.depth, S.src.meta);
+        }
+        overlay(false);
+        requestRender();
+      } catch (err) { showError(err); }
+    });
+  }
+
   function initGL() {
     const canvas = $("view");
     const gl = canvas.getContext("webgl2", {
@@ -982,7 +1005,6 @@ void main() {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     if (bmp) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
-      if (bmp.close) bmp.close();
     } else {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
         new Uint8Array([0, 0, 0, 255]));
@@ -1236,10 +1258,10 @@ void main() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  function renderFinal(mode, useLinear, taps) {
+  function renderFinal(mode, useLinear, taps, strip = null) {
     const gl = S.gl, canvas = $("view"), m = S.meta;
     const maxblurPx = Math.min(canvas.width, canvas.height) * 0.16;
-    if (mode === 0 || mode === 3) nearPasses(canvas, cropScale(), maxblurPx);
+    if ((mode === 0 || mode === 3) && (!strip || strip.first)) nearPasses(canvas, cropScale(), maxblurPx);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.useProgram(S.progFinal);
@@ -1297,8 +1319,30 @@ void main() {
     gl.uniform1i(S.locFinal.u_linear, useLinear ? 1 : 0);
     gl.uniform1i(S.locFinal.u_taps, Math.max(8, Math.min(192, taps || PREVIEW_TAPS)));
     gl.uniform2f(S.locFinal.u_res, canvas.width, canvas.height);
+    if (strip) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(0, strip.y, canvas.width, strip.h);
+    }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (strip) gl.disable(gl.SCISSOR_TEST);
     if (S.busy) glError(gl, "final render", false);
+  }
+
+  // Export in horizontal strips with a pause between them: one full-frame
+  // draw of the lens gather can exceed the phone GPU's watchdog, which resets
+  // the GPU (blank photo) and then kills the tab.
+  async function renderStrips(taps) {
+    const gl = S.gl, canvas = $("view");
+    const effMode = S.mode;
+    const useLinear = S.linearOK && effMode !== 2;
+    const rows = Math.max(32, Math.floor((IS_PHONE ? 600000 : 4000000) / canvas.width));
+    for (let y = 0; y < canvas.height; y += rows) {
+      renderFinal(effMode, useLinear, taps, { y, h: Math.min(rows, canvas.height - y), first: y === 0 });
+      gl.finish();
+      $("overlayBar").style.width = `${35 + 60 * (y + rows) / canvas.height}%`;
+      await sleep(IS_PHONE ? 30 : 0);
+      if (gl.isContextLost()) throw new Error("GPU がリセットされました");
+    }
   }
 
   function render(taps, forExport = false) {
@@ -1332,6 +1376,8 @@ void main() {
     const canvas = $("view");
     canvas.style.width = `${Math.round(w)}px`;
     canvas.style.height = `${Math.round(h)}px`;
+    // Capped at 2x: every pixel runs the full lens gather (phones use fewer
+    // taps while previewing, see PREVIEW_TAPS).
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = Math.max(1, Math.round(w * dpr));
     canvas.height = Math.max(1, Math.round(h * dpr));
@@ -1507,7 +1553,10 @@ void main() {
       uploadMatte(matteBmp);
       if (S.bitmap && S.bitmap.close) S.bitmap.close();
       uploadTextures(bmp, depthBuf, meta);
-      if (bmp.close) bmp.close();   // texture owns the pixels now
+      // Keep the sources: if the GPU is reset (phones do this under memory
+      // pressure) everything is re-uploaded from here.
+      if (S.src) { for (const b of [S.src.bmp, S.src.matte]) if (b && b.close) b.close(); }
+      S.src = { bmp, depth: depthBuf, matte: matteBmp, meta };
       S.bitmap = null;
       prepareDepthLow(new Uint16Array(depthBuf), meta);
 
@@ -1635,7 +1684,7 @@ void main() {
     const w = Math.round(meta.width * cs * k);
     const h = Math.round(meta.height * cs * k);
 
-    overlay(true, "Rendering", `${w} × ${h} px · layered mip bokeh · ${taps} aperture taps`, 35);
+    overlay(true, "書き出し中", `${w} × ${h} px`, 35);
     await sleep(60);
 
     const prevW = canvas.width, prevH = canvas.height;
@@ -1643,7 +1692,7 @@ void main() {
     canvas.width = w;
     canvas.height = h;
     S.mode = mode;
-    render(taps, true);
+    await renderStrips(IS_PHONE ? Math.min(taps, EXPORT_TAPS_PHONE) : taps);
 
     const blob = await new Promise((res) => canvas.toBlob(res, mime, S.quality / 100));
 
@@ -2014,6 +2063,7 @@ void main() {
   /* --------------------------------------------------------------------- boot */
 
   initGL();
+  watchContext();
   window.__S = S; // debug handle for tools/ (headless checks)
   buildCharUI();
   wire();
