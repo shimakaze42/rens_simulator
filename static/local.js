@@ -65,7 +65,7 @@ async function getDepthModel(T, dev, progress) {
     depthModel = {
       processor: await T.AutoProcessor.from_pretrained(DEPTH_MODEL),
       model: await T.AutoModel.from_pretrained(DEPTH_MODEL, {
-        device: dev, dtype: dev === "webgpu" ? "fp16" : "q8", progress_callback: cbFor(progress)("深度モデル"),
+        device: dev, dtype: window.DEPTH_DTYPE || (dev === "webgpu" ? "fp16" : "q8"), progress_callback: cbFor(progress)("深度モデル"),
       }),
     };
   }
@@ -702,7 +702,7 @@ async function analyzeOnce(file, progress) {
     half[i] = toHalf(inv[i]);
     if (i % 7 === 0) zs.push(inv[i] > 1e-4 ? 1 / inv[i] : 2000);
   }
-  const focal35 = exif.focal35 || 26;
+  const focal35 = window.FOCAL35 || exif.focal35 || 26;
   const pct = (q) => Math.min(2000, percentile(zs, q));
 
   // Matte as an image (the renderer samples it in photo uv).
