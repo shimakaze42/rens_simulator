@@ -54,7 +54,7 @@ PRESET = os.environ.get(
 MODEL_LABEL = "Depth Pro 2 · " + {"depthpro2-s": "S", "depthpro2-b": "B",
                                   "depthpro2-l": "L", "depthpro2-h": "H+"}.get(PRESET, PRESET)
 
-DATA = ROOT / "data"
+DATA = Path(os.environ.get("DATA_DIR", ROOT / "data"))
 DATA.mkdir(exist_ok=True)
 
 STATE = {
@@ -571,4 +571,4 @@ if __name__ == "__main__":
 
     print(f"Depth of Field Studio — {MODEL_LABEL}")
     threading.Thread(target=load_model, daemon=True).start()
-    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "7860")), log_level="info")
+    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "7860")), log_level="info")

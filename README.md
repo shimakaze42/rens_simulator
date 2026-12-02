@@ -28,6 +28,7 @@
 
 ```bash
 python -m venv venv
+venv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 venv/bin/pip install -r requirements-cpu.txt
 git clone --depth 1 https://github.com/apple-aiml-research/ml-depth-pro-2.git repo
 venv/bin/pip install -e repo
@@ -48,6 +49,10 @@ node tools/render_cli.js photo.jpg out.jpg --focus 0.5,0.4 --crop 0
 - `--focus u,v`：ピントを合わせる位置（画面上の相対座標）
 - `--preset neutral`：レンズの癖を全部オフにする
 - `--set glow=1.5`：スライダーの値を個別に上書きする
+
+### Docker / Hugging Face Spaces
+
+`Dockerfile` は Hugging Face Spaces（Docker SDK、無料の CPU basic）でそのまま動きます。ポートは 7860 です。
 
 ## 撮影のすすめ（iPhone 12 Pro）
 

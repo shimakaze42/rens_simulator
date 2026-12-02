@@ -1,0 +1,8 @@
+venv
+repo
+data
+torch_cache
+results
+.git
+server.log
+__pycache__

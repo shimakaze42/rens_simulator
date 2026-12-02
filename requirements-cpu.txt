@@ -1,6 +1,5 @@
 # CPU-only install (no NVIDIA GPU). Linux/macOS/Windows.
-torch
-torchvision
+# torch/torchvision: install first (CPU wheels: --index-url https://download.pytorch.org/whl/cpu)
 fastapi>=0.115
 uvicorn[standard]>=0.30
 python-multipart>=0.0.9
