@@ -24,11 +24,11 @@
   // Noctilux-M 50mm f/0.95 ASPH defaults (see docs/LENS_MODEL.md).
   const NOCTILUX = {
     vig: 1.0, falloff: 0.8, curv: 0.25, astig: 0.25, saBack: 0.12, saFront: -0.25,
-    loca: 0.02, glow: 1.2, sharp: 0.35, feather: 0.06, exposure: 0.0,
+    loca: 0.02, glow: 1.2, sharp: 0.35, grain: 1.0, feather: 0.06, exposure: 0.0,
   };
   const NEUTRAL = {
     vig: 0, falloff: 0, curv: 0, astig: 0, saBack: 0, saFront: 0,
-    loca: 0, glow: 0, sharp: 0, feather: 0, exposure: 0.0,
+    loca: 0, glow: 0, sharp: 0, grain: 1.0, feather: 0, exposure: 0.0,
   };
   // UI for the character sliders: [key, label, min, max, step, format]
   const CHAR_UI = [
@@ -42,6 +42,7 @@
     ["loca", "軸上色収差 ε [1/m]", 0, 0.08, 0.001, (v) => v.toFixed(3)],
     ["glow", "開放のにじみ", 0, 2, 0.01, (v) => v.toFixed(2)],
     ["sharp", "ピント部の解像感", 0, 1.5, 0.01, (v) => v.toFixed(2)],
+    ["grain", "ボケ部の粒状感（写真に合わせる）", 0, 2, 0.05, (v) => v.toFixed(2)],
     ["exposure", "露出 [EV]", -2, 3, 0.05, (v) => (v >= 0 ? "+" : "") + v.toFixed(2)],
   ];
 
@@ -135,6 +136,12 @@ void main() {
   float l2 = dot(srgbToLinear(textureLod(u_src, uv, 2.0).rgb), vec3(0.2126, 0.7152, 0.0722));
   float compact = smoothstep(0.15, 0.6, l - la) * (1.0 - smoothstep(0.35, 0.75, l2 - la));
   float gain = 1.0 + u_float * u_highlight * 60.0 * clip * compact;
+  // Sun glints on leaves, wet stones, metal edges: bright local peaks that
+  // the camera did not clip still carry several times their neighbourhood's
+  // light. A modest gain lets each of them open into its own disc, which is
+  // what gives out-of-focus foliage its texture instead of a flat wash.
+  float glint = smoothstep(0.06, 0.25, l - la) * smoothstep(0.25, 0.6, m) * (1.0 - clip);
+  gain += u_float * u_highlight * 6.0 * glint;
   // Push toward the light's own hue: clipped channels hide its colour.
   vec3 hue = c / max(m, 1e-3);
   outColor = vec4(mix(c, hue, clip * compact * 0.3) * gain, 1.0);
@@ -198,6 +205,7 @@ uniform float u_sharpLod;
 uniform sampler2D u_near;   // dilated foreground reach / u_maxblur
 uniform sampler2D u_orig;   // the photo as shot (sRGB, <= 1), for halo/detail
 uniform sampler2D u_matte;  // subject layer from the server (1 = subject)
+uniform float u_vigArea[17]; // pupil area left by optical vignetting, h = 0..1
 
 const int MAXTAPS = 192;
 const float GOLDEN = 2.399963229728653;
@@ -347,6 +355,8 @@ void main() {
 
   vec3 col = min(base, vec3(1.0));
   vec3 nw = vec3(0.0);   // foreground coverage gathered below
+  vec3 frontCol = vec3(0.0);  // premultiplied front layer, composited last
+  vec3 frontA = vec3(0.0);
   float spacingOut = 0.0; // tap spacing in px, for the smoothing pass
   // The reach map was rendered into an FBO whose rows already run in output
   // uv order (see NEAR_FRAG), so it is sampled with v_uv as is.
@@ -372,6 +382,8 @@ void main() {
     float jit = ign(gl_FragCoord.yx + 17.0);
     vec3 sum = vec3(0.0);
     vec3 wsum = vec3(0.0);
+    vec3 fill = vec3(0.0);   // what lies behind the front layer (unweighted)
+    float fillW = 0.0;
     for (int i = 0; i < MAXTAPS; i++) {
       if (i >= u_taps) break;
       float fi = float(i) + 0.5;
@@ -393,9 +405,24 @@ void main() {
       vec3 w = vec3(psf(-o, srad.r, sg, h, er, et),
                     psf(-o, srad.g, sg, h, er, et),
                     psf(-o, srad.b, sg, h, er, et));
-      bool nearer = sdel > 0.0 && sd > d * 1.03 + 0.01 && srad.g > rmax + 0.5;
-      if (nearer) {
-        vec3 cov = w * tapArea / (PI * max(srad * srad, vec3(0.25)));
+      // Two optical layers. FRONT: anything in front of the focus surface
+      // that is visibly blurred. Its light spreads over its whole disc and
+      // only partly covers what is behind it, on both sides of its outline,
+      // so it is composited as coverage (premultiplied, energy-normalised).
+      // A pixel inside a front object near its edge is therefore only about
+      // half covered and lets the scene behind show through: the edge of a
+      // blurred foreground object melts inward as well as outward instead of
+      // ending in a cut-out line.
+      bool front = sdel > 0.0 && srad.g > 1.5 && (sd > d * 1.03 + 0.01 || sdel >= delta - 1e-4);
+      if (!front) { fill += sc; fillW += 1.0; }
+      if (front) {
+        // The cat's-eye pupil is smaller than the stop, but it passes the
+        // same light per unit area: a source's energy is spread over the
+        // area that is left, not over the full disc.
+        float hi = clamp(h, 0.0, 1.0) * 16.0;
+        int h0 = int(floor(hi));
+        float vigA = mix(u_vigArea[h0], u_vigArea[min(h0 + 1, 16)], fract(hi));
+        vec3 cov = w * tapArea / (PI * max(srad * srad, vec3(0.25)) * max(vigA, 0.05));
         nsum += sc * cov;
         nw += cov;
       } else {
@@ -408,11 +435,15 @@ void main() {
       }
     }
     vec3 own = rmax >= 0.55 ? expandHighlight(base) : min(base, vec3(1.0));
-    vec3 behind = rmax >= 0.55
-      ? mix(own, sum / max(wsum, vec3(1e-9)), step(vec3(1e-8), wsum))
-      : own;
-    vec3 alpha = clamp(nw, 0.0, 1.0);
-    col = mix(behind, nsum / max(nw, vec3(1e-4)), alpha);
+    // Behind the front layer: the back layer's own gather where it has one;
+    // for a pixel that is itself front, its background is hidden in the
+    // photo, so the nearest visible non-front neighbours stand in for it.
+    vec3 hidden = fillW > 0.0 ? fill / fillW : own;
+    bool selfFront = delta > 0.0 && rmax > 1.5;
+    vec3 behind = wsum.g > 1e-8 ? sum / max(wsum, vec3(1e-9)) : (selfFront ? hidden : own);
+    frontA = clamp(nw, 0.0, 1.0);
+    frontCol = nsum / max(nw, vec3(1e-4));
+    col = behind;
   }
 
   // ---- Two layers: the in-focus subject and everything else -------------
@@ -425,9 +456,7 @@ void main() {
   float sharpZone = 1.0 - smoothstep(0.6, 2.5, rmax);          // truly in focus
   float subjZone = matte * (1.0 - smoothstep(3.0, 8.0, rmax));  // subject, near focus
   float layer = max(sharpZone, subjZone);
-  // Foreground bokeh still passes in front of the subject.
-  float nearCover = 0.0;
-  if (max(rmax, nearReach) >= 0.55) nearCover = clamp(max(nw.r, max(nw.g, nw.b)), 0.0, 1.0);
+
   // Calm resolution: luminance-only unsharp mask at ~2 px, soft-limited so
   // speculars, zips and watch bands cannot ring or sparkle.
   vec3 o0 = origLinear(uvS, 0.0);
@@ -437,7 +466,11 @@ void main() {
   float lim = 0.04 + 0.15 * lumB;
   dl = lim * dl / (lim + abs(dl));
   vec3 crisp = o0 * (1.0 + u_sharp * dl / max(lum0, 1e-3));
-  col = mix(col, crisp, layer * (1.0 - nearCover));
+  col = mix(col, crisp, layer);
+  if (u_mode == 4) { outColor = vec4(frontA.g, nearReach / u_maxblur * 4.0, rmax / u_maxblur * 4.0, 1.0); return; }
+  // The front layer (foreground bokeh) goes over everything behind it,
+  // including the crisp in-focus layer, exactly once.
+  col = mix(col, frontCol, frontA);
 
   // Spherical-aberration light: in the defocused field a clamped veil makes
   // backlit areas glow; in focus only a faint, wide skirt from bright light
@@ -475,13 +508,29 @@ precision highp float;
 in vec2 v_uv;
 out vec4 outColor;
 uniform sampler2D u_src;
+uniform float u_grain;      // the photo's sensor-noise sigma (sRGB units)
+uniform float u_seed;
 const float GOLDEN = 2.399963229728653;
+
+// Grain: the gather averaged the photo's own sensor noise away in the
+// blurred areas; putting the same amount back is what stops them reading as
+// painted next to the (still grainy) in-focus areas.
+vec3 regrain(vec3 c, float blurred) {
+  vec2 gp = gl_FragCoord.xy + u_seed;
+  float n1 = fract(sin(dot(gp, vec2(12.9898, 78.233))) * 43758.5453);
+  float n2 = fract(sin(dot(gp, vec2(39.3468, 11.135))) * 24634.6345);
+  float g = sqrt(-2.0 * log(max(n1, 1e-4))) * cos(6.2831853 * n2);
+  float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  return c + vec3(u_grain * g * blurred * (0.5 + sqrt(clamp(lum, 0.0, 1.0))));
+}
+
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   ivec2 sz = textureSize(u_src, 0);
   vec4 c = texelFetch(u_src, p, 0);
   float sp = c.a * 24.0;
-  if (sp < 0.9) { outColor = vec4(c.rgb, 1.0); return; }
+  float blurred = smoothstep(0.0, 0.04, c.a);
+  if (sp < 0.9) { outColor = vec4(regrain(c.rgb, blurred), 1.0); return; }
   float rad = min(sp * 1.1, 24.0);
   vec3 sum = c.rgb;
   float wsum = 1.0;
@@ -495,7 +544,7 @@ void main() {
     sum += s.rgb * w;
     wsum += w;
   }
-  outColor = vec4(sum / wsum, 1.0);
+  outColor = vec4(regrain(sum / wsum, blurred), 1.0);
 }`;
 
   // Near-field reach map. A blurred foreground object spreads over whatever
@@ -863,7 +912,7 @@ void main() {
     S.progPre = makeProgram(gl, PRE_FRAG, `pre-pass`);
     S.progNear = makeProgram(gl, NEAR_FRAG, `near reach`);
     S.progSmooth = makeProgram(gl, SMOOTH_FRAG, `smooth`);
-    S.locSmooth = { u_src: gl.getUniformLocation(S.progSmooth, "u_src") };
+    S.locSmooth = uniformLocations(gl, S.progSmooth, [`u_src`, `u_grain`, `u_seed`]);
     S.postTex = gl.createTexture();
     S.postSize = [0, 0];
     S.progDilate = makeProgram(gl, DILATE_FRAG, `near dilate`);
@@ -880,7 +929,7 @@ void main() {
       `u_dnear`, `u_dfar`, `u_mode`, `u_linear`, `u_taps`, `u_res`,
       `u_cropOff`, `u_cropScale`, `u_srcPerOut`, `u_vig`, `u_falloff`, `u_curv`,
       `u_astig`, `u_saBack`, `u_saFront`, `u_loca`, `u_glow`, `u_sharp`,
-      `u_feather`, `u_exposure`, `u_glowLod`, `u_sharpLod`, `u_near`, `u_orig`, `u_matte`,
+      `u_feather`, `u_exposure`, `u_glowLod`, `u_sharpLod`, `u_near`, `u_orig`, `u_matte`, `u_vigArea`,
     ]);
     S.locLayer = uniformLocations(gl, S.progLayer, [
       `u_photo`, `u_depth`, `u_fpxNative`, `u_fmm`, `u_fstop`, `u_focus`,
@@ -1040,6 +1089,30 @@ void main() {
       }
     }
     return out;
+  }
+
+  // Sensor-noise estimate (sRGB units): median absolute Laplacian of the
+  // luminance over a full-resolution centre crop, scaled to a Gaussian sigma
+  // (Immerkaer's method). Texture inflates it a little; it is capped.
+  function measureGrain(bmp) {
+    try {
+      const W = Math.min(512, bmp.width), H = Math.min(512, bmp.height);
+      const c = document.createElement("canvas");
+      c.width = W; c.height = H;
+      const x = c.getContext("2d", { willReadFrequently: true });
+      x.drawImage(bmp, (bmp.width - W) / 2, (bmp.height - H) / 2, W, H, 0, 0, W, H);
+      const d = x.getImageData(0, 0, W, H).data;
+      const L = new Float32Array(W * H);
+      for (let i = 0; i < W * H; i++) L[i] = (0.2126 * d[4 * i] + 0.7152 * d[4 * i + 1] + 0.0722 * d[4 * i + 2]) / 255;
+      const v = [];
+      for (let y = 1; y < H - 1; y += 2) for (let xx = 1; xx < W - 1; xx += 2) {
+        const i = y * W + xx;
+        v.push(Math.abs(L[i - W - 1] - 2 * L[i - W] + L[i - W + 1] - 2 * L[i - 1] + 4 * L[i] - 2 * L[i + 1] + L[i + W - 1] - 2 * L[i + W] + L[i + W + 1]));
+      }
+      v.sort((a, b) => a - b);
+      const sigma = v[v.length >> 1] * 1.4826 / 6;
+      return Math.min(0.03, Math.max(0.002, sigma));
+    } catch { return 0.006; }
   }
 
   // Subject layer; a 1x1 black texture when the server found no subject.
@@ -1302,6 +1375,34 @@ void main() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
+  // Fraction of the stop that survives the two barrels at image height h
+  // (same geometry as psf() in the shader), on a 17-entry table. Cached per
+  // aperture / vignetting strength.
+  let vigCache = { key: "", table: null };
+  function vigAreaTable() {
+    const N = FSTOPS[S.fstopIdx], vig = S.ch.vig;
+    const key = `${N}|${vig}`;
+    if (vigCache.key === key) return vigCache.table;
+    const B1 = 1.344, K1 = 1.204, B2 = 1.513, K2 = 1.106, VPOW = 0.6;
+    const a = 0.95 / Math.max(N, 0.95);
+    const t = new Float32Array(17);
+    const G = 48;
+    for (let k = 0; k <= 16; k++) {
+      const hk = Math.pow(k / 16, VPOW) * vig;
+      let inside = 0, total = 0;
+      for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) {
+        const qx = (i + 0.5) / G * 2 - 1, qy = (j + 0.5) / G * 2 - 1;
+        if (qx * qx + qy * qy > 1) continue;
+        total++;
+        const px = qx * a, py = qy * a;
+        if (Math.hypot(px - K1 * hk, py) <= B1 && Math.hypot(px + K2 * hk, py) <= B2) inside++;
+      }
+      t[k] = inside / total;
+    }
+    vigCache = { key, table: t };
+    return t;
+  }
+
   function ensurePost(w, h) {
     const gl = S.gl;
     if (S.postSize[0] === w && S.postSize[1] === h) return;
@@ -1323,14 +1424,16 @@ void main() {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, S.postTex);
     gl.uniform1i(S.locSmooth.u_src, 0);
+    gl.uniform1f(S.locSmooth.u_grain, (S.grain || 0) * (S.ch.grain ?? 1));
+    gl.uniform1f(S.locSmooth.u_seed, 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
   function renderFinal(mode, useLinear, taps, strip = null) {
     const gl = S.gl, canvas = $("view"), m = S.meta;
     const maxblurPx = Math.min(canvas.width, canvas.height) * 0.16;
-    if ((mode === 0 || mode === 3) && (!strip || strip.first)) nearPasses(canvas, cropScale(), maxblurPx);
-    const toPost = mode === 0;
+    if ((mode === 0 || mode === 3 || mode === 4) && (!strip || strip.first)) nearPasses(canvas, cropScale(), maxblurPx);
+    const toPost = mode === 0;  // debug modes 3/4 draw straight to the canvas
     if (toPost) { ensurePost(canvas.width, canvas.height); attachTarget(S.postTex); }
     else gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
@@ -1352,6 +1455,7 @@ void main() {
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, S.tex.matte);
     gl.uniform1i(S.locFinal.u_matte, 4);
+    gl.uniform1fv(S.locFinal.u_vigArea, vigAreaTable());
 
     const fmm = effFocal();
     gl.uniform1f(S.locFinal.u_fpxNative, m.f_px);
@@ -1638,6 +1742,8 @@ void main() {
       // pressure) everything is re-uploaded from here.
       if (S.src) { for (const b of [S.src.bmp, S.src.matte]) if (b && b.close) b.close(); }
       S.src = { bmp, depth: depthBuf, matte: matteBmp, meta };
+      S.grain = measureGrain(bmp);
+      console.info("grain sigma", S.grain.toFixed(4));
       S.bitmap = null;
       prepareDepthLow(new Uint16Array(depthBuf), meta);
 

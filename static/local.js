@@ -562,6 +562,10 @@ async function analyzeOnce(file, progress) {
 
   progress("深度を推定中", 0.3);
   const tD = performance.now();
+  // Inference size (multiple of 14). 518 is the model's training size;
+  // larger keeps more separation between small things (leaves, stems).
+  const DSIZE = window.DEPTH_INFER || 518;
+  depthModel.processor.image_processor.size = { height: DSIZE, width: DSIZE };
   const dIn = await depthModel.processor(raw);
   const { predicted_depth } = await depthModel.model(dIn);
   const dd = predicted_depth.dims;   // [1, h, w] or [h, w]
