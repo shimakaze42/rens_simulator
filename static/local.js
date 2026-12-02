@@ -628,7 +628,13 @@ async function analyzeOnce(file, progress) {
 
   // Object-level depth and ordering (see orderObjects).
   let objInfo = { count: 0 };
-  if (!window.NO_OBJ) try {
+  // Object segmentation needs a few hundred MB while it runs: off by
+  // default on phones (it ended the tab on an iPhone 12 Pro), on elsewhere.
+  // The "物体ごとの前後関係" switch in the panel overrides this.
+  const objPref = localStorage.getItem("rens_objects");
+  const useObjects = !window.NO_OBJ && (objPref !== null ? objPref === "1" : !IS_PHONE);
+  if (!useObjects) console.info("objects off");
+  if (useObjects) try {
     await getSamModel(T, progress);
     progress("物体を認識中", 0.62);
     const seg = await segmentObjects(T, raw, dw, dh, progress);

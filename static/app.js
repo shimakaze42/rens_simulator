@@ -2001,6 +2001,14 @@ void main() {
 
     $("presetNocti").onclick = () => applyPreset("noctilux");
     $("presetNeutral").onclick = () => applyPreset("neutral");
+    {
+      const phone = /iPhone|iPad|Android/.test(navigator.userAgent);
+      const pref = localStorage.getItem("rens_objects");
+      $("objToggle").checked = pref !== null ? pref === "1" : !phone;
+      $("objToggle").addEventListener("change", (e) => {
+        localStorage.setItem("rens_objects", e.target.checked ? "1" : "0");
+      });
+    }
     $("cropToggle").addEventListener("change", (e) => {
       S.crop = e.target.checked;
       updateFocusUI();
