@@ -868,6 +868,8 @@ const FF_DIAG = Math.hypot(36, 24);
 let tjs = null;
 let depthModel = null;
 let matteModel = null;
+let samModel = null;
+const SAM_MODEL = "Xenova/slimsam-77-uniform";
 
 async function lib() {
   if (!tjs) {
@@ -902,6 +904,15 @@ async function loadModels(progress) {
       processor: await T.AutoProcessor.from_pretrained(DEPTH_MODEL),
       model: await T.AutoModel.from_pretrained(DEPTH_MODEL, {
         device: dev, dtype: dev === "webgpu" ? "fp16" : "q8", progress_callback: cb("深度モデル"),
+      }),
+    };
+  }
+  if (!samModel) {
+    progress("物体認識モデルを読み込み中（初回のみ約14MB）", 0);
+    samModel = {
+      processor: await T.AutoProcessor.from_pretrained(SAM_MODEL),
+      model: await T.SamModel.from_pretrained(SAM_MODEL, {
+        device: "wasm", dtype: "q8", progress_callback: cb("物体認識モデル"),
       }),
     };
   }
@@ -1099,6 +1110,210 @@ function toHalf(x) {
   return s | (e << 10) | (m >>> 13);
 }
 
+// ----------------------------------------------------- objects & ordering
+//
+// Depth networks smear depth across object outlines (they predict at ~518 px
+// and regress to the mean at discontinuities), which is where a synthetic
+// bokeh looks wrong: half a flower blurred, a cup's rim taking the table's
+// depth. Objects are cut out first and depth is decided per object:
+//
+// 1. Segment everything: SlimSAM is prompted with a grid of points; the best
+//    of its three masks per point is kept if confident, duplicates are
+//    removed (IoU), and every pixel is given to the smallest mask holding it.
+// 2. Per object, the band along its outline (where the network blends it
+//    with the background) is refilled from the object's own interior; the
+//    interior keeps its relief. A robust plane fit of the interior gives
+//    the object's depth at its outline for the ordering test.
+// 3. Ordering: an object mostly enclosed by another region occludes it, so at
+//    their common boundary its disparity must not be lower (farther) than the
+//    surround's. If it is, the object is moved forward to match.
+
+async function segmentObjects(T, raw, w, h, progress) {
+  const { processor, model } = samModel;
+  const tE = performance.now();
+  const inputs = await processor(raw);
+  const emb = await model.get_image_embeddings(inputs);
+  console.info("sam encoder", `${((performance.now() - tE) / 1000).toFixed(1)}s`);
+  const [rh, rw] = inputs.reshaped_input_sizes[0];          // resized (long side 1024)
+  const G = IS_PHONE ? 10 : 14;
+  const pts = [];
+  for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) pts.push([(i + 0.5) / G, (j + 0.5) / G]);
+  const masks = [];
+  const covered = new Uint8Array(w * h);   // pixels already inside a confident mask
+  const CH = 16;
+  const tS = performance.now();
+  let asked = 0;
+  for (let c = 0; c < pts.length; c += CH) {
+    // Points that already fall inside a found object add nothing: skip them.
+    const chunk = pts.slice(c, c + CH).filter(([u, v]) =>
+      !covered[Math.min(h - 1, Math.floor(v * h)) * w + Math.min(w - 1, Math.floor(u * w))]);
+    if (!chunk.length) continue;
+    asked += chunk.length;
+    const P = chunk.length;
+    const pd = new Float32Array(P * 2);
+    chunk.forEach(([u, v], k) => { pd[2 * k] = u * rw; pd[2 * k + 1] = v * rh; });
+    const out = await model({
+      ...emb,
+      input_points: new T.Tensor("float32", pd, [1, P, 1, 2]),
+      input_labels: new T.Tensor("int64", new BigInt64Array(P).fill(1n), [1, P, 1]),
+    });
+    const pm = out.pred_masks.data, iou = out.iou_scores.data;
+    const S = out.pred_masks.dims[out.pred_masks.dims.length - 1];  // 256
+    for (let k = 0; k < P; k++) {
+      // Prefer the most confident of the three granularities that is not
+      // (almost) the whole frame.
+      let best = -1, bs = 0;
+      for (let m = 0; m < 3; m++) {
+        const s = iou[k * 3 + m];
+        if (s > bs) {
+          let area = 0;
+          const off = (k * 3 + m) * S * S;
+          for (let q = 0; q < S * S; q += 7) if (pm[off + q] > 0) area++;
+          const frac = area / (S * S / 7) / ((rw / 1024) * (rh / 1024));
+          if (frac < 0.6 && frac > 0.002) { best = m; bs = s; }
+        }
+      }
+      if (best < 0 || bs < 0.82) continue;
+      // Resample to the depth grid (the 256 mask spans the padded 1024
+      // square). Bilinear on the logits, then threshold: smooth outlines
+      // instead of a 4x staircase.
+      const off = (k * 3 + best) * S * S;
+      const mk = new Uint8Array(w * h);
+      let area = 0;
+      for (let y = 0; y < h; y++) {
+        const fy = Math.min(S - 1.001, Math.max(0, (y + 0.5) / h * rh / 1024 * S - 0.5));
+        const y0 = Math.floor(fy), ty = fy - y0;
+        for (let x = 0; x < w; x++) {
+          const fx = Math.min(S - 1.001, Math.max(0, (x + 0.5) / w * rw / 1024 * S - 0.5));
+          const x0 = Math.floor(fx), tx = fx - x0;
+          const a = pm[off + y0 * S + x0] * (1 - tx) + pm[off + y0 * S + x0 + 1] * tx;
+          const b2 = pm[off + (y0 + 1) * S + x0] * (1 - tx) + pm[off + (y0 + 1) * S + x0 + 1] * tx;
+          if (a * (1 - ty) + b2 * ty > 0) { mk[y * w + x] = 1; area++; }
+        }
+      }
+      if (bs > 0.88) for (let i = 0; i < mk.length; i++) if (mk[i]) covered[i] = 1;
+      masks.push({ mk, area, score: bs });
+    }
+    progress("物体を認識中", 0.62 + 0.1 * (c + CH) / pts.length);
+  }
+  console.info("sam", `${asked}/${pts.length} prompts`, `${((performance.now() - tS) / 1000).toFixed(1)}s`);
+  // De-duplicate (keep the higher score when IoU > 0.75).
+  masks.sort((a, b) => b.score - a.score);
+  const kept = [];
+  for (const m of masks) {
+    let dup = false;
+    for (const k of kept) {
+      let inter = 0;
+      for (let i = 0; i < m.mk.length; i += 3) if (m.mk[i] && k.mk[i]) inter++;
+      inter *= 3;
+      if (inter / (m.area + k.area - inter) > 0.75) { dup = true; break; }
+    }
+    if (!dup) kept.push(m);
+    if (kept.length >= 48) break;
+  }
+  // Label map: each pixel goes to the smallest mask containing it.
+  kept.sort((a, b) => a.area - b.area);
+  const label = new Int16Array(w * h).fill(-1);
+  kept.forEach((m, id) => {
+    for (let i = 0; i < label.length; i++) if (m.mk[i] && label[i] < 0) label[i] = id;
+  });
+  return { label, count: kept.length };
+}
+
+function orderObjects(rel, label, count, w, h) {
+  const r = Math.max(2, Math.round(0.006 * Math.max(w, h)));
+  const out = Float32Array.from(rel);
+  const stats = [];
+  // Bounding boxes first: every per-object step then works on a small window.
+  const bb = Array.from({ length: count }, () => [w, h, -1, -1, 0]);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const id = label[y * w + x];
+    if (id < 0) continue;
+    const b = bb[id];
+    if (x < b[0]) b[0] = x; if (y < b[1]) b[1] = y; if (x > b[2]) b[2] = x; if (y > b[3]) b[3] = y; b[4]++;
+  }
+  const pad = 2 * r + 2;
+  for (let id = 0; id < count; id++) {
+    const [bx0, by0, bx1, by1, area] = bb[id];
+    // Objects only: tiny specks are noise, and large regions (sky, a wall,
+    // the ground) are surfaces the network already handles; fitting a plane
+    // there would pull the sky off infinity.
+    if (area < 0.0015 * w * h || area > 0.25 * w * h) continue;
+    const X0 = Math.max(0, bx0 - pad), Y0 = Math.max(0, by0 - pad);
+    const X1 = Math.min(w - 1, bx1 + pad), Y1 = Math.min(h - 1, by1 + pad);
+    const sw = X1 - X0 + 1, sh = Y1 - Y0 + 1;
+    const m = new Uint8Array(sw * sh);
+    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) if (label[(y + Y0) * w + x + X0] === id) m[y * sw + x] = 1;
+    const inner = erodeDilate(m, sw, sh, 2 * r, false);
+    const ring = erodeDilate(m, sw, sh, r * 2, true);
+    // Robust plane fit d = a x + b y + c on the interior (two passes, the
+    // second drops the worst 20 % residuals). Coordinates in frame units.
+    const xs = [], ys = [], ds = [];
+    for (let y = 0; y < sh; y += 2) for (let x = 0; x < sw; x += 2) {
+      if (inner[y * sw + x]) { xs.push((x + X0) / w); ys.push((y + Y0) / h); ds.push(rel[(y + Y0) * w + x + X0]); }
+    }
+    if (ds.length < 30 || percentile(ds, 0.5) < 0.03) continue;   // at infinity
+    let pl = fitPlane(xs, ys, ds);
+    const res = ds.map((d, k) => Math.abs(d - (pl[0] * xs[k] + pl[1] * ys[k] + pl[2])));
+    const cut = percentile(res, 0.8);
+    const sel = (a) => a.filter((_, k) => res[k] <= cut);
+    pl = fitPlane(sel(xs), sel(ys), sel(ds));
+    // Boundary comparison: object side vs surround side of the outline.
+    const inB = [], outB = [];
+    let enclosed = 0, ringN = 0;
+    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+      const i = y * sw + x;
+      if (!ring[i] || m[i]) continue;
+      const gx = x + X0, gy = y + Y0;
+      ringN++;
+      if (gx > 0 && gx < w - 1 && gy > 0 && gy < h - 1) enclosed++;
+      outB.push(rel[gy * w + gx]);
+      inB.push(pl[0] * gx / w + pl[1] * gy / h + pl[2]);
+    }
+    if (!ringN) continue;
+    const encl = enclosed / ringN;
+    const dIn = percentile(inB, 0.5), dOut = percentile(outB, 0.5);
+    let lift = 0;
+    // A clearly farther enclosed region is a hole (sky between branches, a
+    // window), not an object: only small reversals, the kind edge smear
+    // causes, are corrected. rel is normalised to ~[0, 1].
+    if (encl > 0.9 && dIn < dOut && dOut - dIn < 0.12 && dIn > 0.05) lift = (dOut - dIn) * 1.05;
+    // The interior keeps the network's own relief (a hand held forward stays
+    // forward). Only the band along the outline, where the network blends
+    // the object with whatever is behind it, is rebuilt from the interior.
+    const sub = new Float32Array(sw * sh), known = new Float32Array(sw * sh);
+    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+      const k = y * sw + x;
+      sub[k] = rel[(y + Y0) * w + x + X0];
+      known[k] = inner[k];
+    }
+    const filled = pushPull(sub, known, sw, sh);
+    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+      const k = y * sw + x;
+      if (!m[k]) continue;
+      const i = (y + Y0) * w + x + X0;
+      out[i] = Math.max(0, (inner[k] ? rel[i] : filled[k]) + lift);
+    }
+    stats.push({ id, area, encl: +encl.toFixed(2), lift: +lift.toFixed(3) });
+  }
+  return { rel: out, stats };
+}
+
+function fitPlane(xs, ys, ds) {
+  // Least squares for d = a x + b y + c (3x3 normal equations).
+  let sxx = 0, sxy = 0, sx = 0, syy = 0, sy = 0, n = xs.length, sxd = 0, syd = 0, sd = 0;
+  for (let k = 0; k < n; k++) {
+    const x = xs[k], y = ys[k], d = ds[k];
+    sxx += x * x; sxy += x * y; sx += x; syy += y * y; sy += y; sxd += x * d; syd += y * d; sd += d;
+  }
+  const A = [[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, n]], B = [sxd, syd, sd];
+  const det = (M) => M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+  const D = det(A);
+  if (Math.abs(D) < 1e-12) return [0, 0, sd / Math.max(1, n)];
+  const col = (j) => A.map((row, r) => row.map((v, c) => (c === j ? B[r] : v)));
+  return [det(col(0)) / D, det(col(1)) / D, det(col(2)) / D];
+}
+
 // ------------------------------------------------------------------ main
 
 async function analyze(file, progress = () => {}) {
@@ -1111,6 +1326,7 @@ async function analyze(file, progress = () => {}) {
     forceWasm = true;
     depthModel = null;
     matteModel = null;
+    samModel = null;
     progress("GPUで失敗したためCPUで再試行中", 0);
     return analyzeOnce(file, progress);
   }
@@ -1181,6 +1397,22 @@ async function analyzeOnce(file, progress) {
   let rel = new Float32Array(dw * dh);
   for (let i = 0; i < rel.length; i++) rel[i] = Math.max(0, (disp[i] - lo) / Math.max(hi - lo, 1e-6));
   rel = guided(rel, I, dw, dh, Math.max(2, Math.round(dw / 256)), 2e-4);
+
+  // Object-level depth and ordering (see orderObjects).
+  let objInfo = { count: 0 };
+  if (!window.NO_OBJ) try {
+    progress("物体を認識中", 0.62);
+    const seg = await segmentObjects(T, raw, dw, dh, progress);
+    const tO = performance.now();
+    const ord = orderObjects(rel, seg.label, seg.count, dw, dh);
+    console.info("ordering", `${((performance.now() - tO) / 1000).toFixed(1)}s`);
+    if (window.DEBUG_OBJ) window.__obj = { label: seg.label, w: dw, h: dh, stats: ord.stats };
+    rel = ord.rel;
+    objInfo = { count: seg.count, fixed: ord.stats.filter((s) => s.lift > 0).length };
+    console.info("objects", seg.count, "moved forward", objInfo.fixed);
+  } catch (err) {
+    console.warn("object ordering skipped", err);
+  }
 
   // Subject layer: re-cut the person's outline with the matte (same idea
   // as edges.py on the server).
@@ -1255,6 +1487,8 @@ async function analyzeOnce(file, progress) {
     // weights stay in the browser cache, so the next photo reloads quickly.
     try { await depthModel.model.dispose(); } catch { /* ignore */ }
     try { await matteModel.model.dispose(); } catch { /* ignore */ }
+    try { await samModel.model.dispose(); } catch { /* ignore */ }
+    samModel = null;
     depthModel = null;
     matteModel = null;
   }
