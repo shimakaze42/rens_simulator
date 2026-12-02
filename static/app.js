@@ -290,17 +290,8 @@ float psf(vec2 v, float rad, float sg, float h, vec2 er, vec2 et) {
 }
 
 vec3 depthRamp(float t) {
-  const vec3 c0 = vec3(1.00, 0.30, 0.16);
-  const vec3 c1 = vec3(1.00, 0.70, 0.20);
-  const vec3 c2 = vec3(0.98, 0.95, 0.62);
-  const vec3 c3 = vec3(0.36, 0.86, 0.86);
-  const vec3 c4 = vec3(0.24, 0.45, 0.95);
-  t = clamp(t, 0.0, 1.0);
-  float s = t * 4.0;
-  if (s < 1.0) return mix(c0, c1, s);
-  if (s < 2.0) return mix(c1, c2, s - 1.0);
-  if (s < 3.0) return mix(c2, c3, s - 2.0);
-  return mix(c3, c4, s - 3.0);
+  // Monochrome: near = light, far = dark.
+  return vec3(mix(0.92, 0.08, clamp(t, 0.0, 1.0)));
 }
 
 // Clipped highlights are re-expanded so a street light keeps its energy
@@ -1919,7 +1910,7 @@ void main() {
           const s = await fetch("/api/status").then((r) => r.json());
           const badge = $("gpuBadge");
           if (s.status === "ready") {
-            badge.textContent = `${s.device === "cuda" ? "GPU" : "CPU"} · H+ ready`;
+            badge.textContent = `${s.device === "cuda" ? "GPU" : "CPU"} · ready`;
             badge.className = "badge ok";
             return true;
           }
@@ -1948,9 +1939,10 @@ void main() {
   async function statusProbe() {
     try {
       const s = await fetch("/api/status").then((r) => r.json());
+      if (s.model && $("modelBadge")) $("modelBadge").textContent = s.model;
       const badge = $("gpuBadge");
       if (s.status === "ready") {
-        badge.textContent = `${s.device === "cuda" ? "GPU" : "CPU"} · H+ ready`;
+        badge.textContent = `${s.device === "cuda" ? "GPU" : "CPU"} · ready`;
         badge.className = "badge ok";
       } else if (s.status === "error") {
         badge.textContent = "model error";
