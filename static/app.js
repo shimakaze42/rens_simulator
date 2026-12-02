@@ -347,6 +347,7 @@ void main() {
 
   vec3 col = min(base, vec3(1.0));
   vec3 nw = vec3(0.0);   // foreground coverage gathered below
+  float spacingOut = 0.0; // tap spacing in px, for the smoothing pass
   // The reach map was rendered into an FBO whose rows already run in output
   // uv order (see NEAR_FRAG), so it is sampled with v_uv as is.
   float nearReach = texture(u_near, v_uv).r * u_maxblur;
@@ -363,6 +364,7 @@ void main() {
     float tapArea = PI * R * R / float(u_taps);
     vec3 nsum = vec3(0.0);
     float spacing = R * sqrt(PI / float(u_taps));
+    spacingOut = spacing;
     // Pre-filter each tap over (slightly more than) its own share of the
     // disc, so a point light is always caught by some tap: no aliasing rings.
     float lod = clamp(log2(max(1.0, spacing * u_srcPerOut)) + 0.25, 0.0, 7.0);
@@ -458,7 +460,42 @@ void main() {
 
   col = max(col, 0.0) * exp2(u_exposure);
   if (u_linear == 1) col = shoulder(col);
-  outColor = vec4(encode(col), 1.0);
+  // Alpha carries the gather's tap spacing (0 = in focus) for SMOOTH_FRAG.
+  float sharpLayer = max(1.0 - smoothstep(0.6, 2.5, rmax), 0.0);
+  outColor = vec4(encode(col), clamp(spacingOut / 24.0, 0.0, 1.0) * (1.0 - sharpLayer));
+}`;
+
+  // Smoothing pass. A disc of radius R sampled with N taps leaves a grain of
+  // about R*sqrt(pi/N): visible as a mosaic in very large f/0.95 blur. Each
+  // blurred pixel is averaged with neighbours within that grain that are
+  // themselves at least half as blurred, so the grain melts while in-focus
+  // pixels and the edges of sharp objects are never touched.
+  const SMOOTH_FRAG = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 outColor;
+uniform sampler2D u_src;
+const float GOLDEN = 2.399963229728653;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  ivec2 sz = textureSize(u_src, 0);
+  vec4 c = texelFetch(u_src, p, 0);
+  float sp = c.a * 24.0;
+  if (sp < 0.9) { outColor = vec4(c.rgb, 1.0); return; }
+  float rad = min(sp * 1.1, 24.0);
+  vec3 sum = c.rgb;
+  float wsum = 1.0;
+  for (int i = 0; i < 16; i++) {
+    float fi = float(i) + 0.5;
+    float r = sqrt(fi / 16.0) * rad;
+    float ang = fi * GOLDEN;
+    ivec2 q = clamp(p + ivec2(round(vec2(cos(ang), sin(ang)) * r)), ivec2(0), sz - 1);
+    vec4 s = texelFetch(u_src, q, 0);
+    float w = step(sp * 0.5, s.a * 24.0);
+    sum += s.rgb * w;
+    wsum += w;
+  }
+  outColor = vec4(sum / wsum, 1.0);
 }`;
 
   // Near-field reach map. A blurred foreground object spreads over whatever
@@ -795,6 +832,7 @@ void main() {
       console.warn("webglcontextrestored");
       try {
         S.targets = null;
+        S.postSize = [0, 0];
         initGL();
         if (S.src) {
           uploadMatte(S.src.matte);
@@ -824,6 +862,10 @@ void main() {
     S.progBlur = makeProgram(gl, LAYER_BLUR_FRAG, `layer blur`);
     S.progPre = makeProgram(gl, PRE_FRAG, `pre-pass`);
     S.progNear = makeProgram(gl, NEAR_FRAG, `near reach`);
+    S.progSmooth = makeProgram(gl, SMOOTH_FRAG, `smooth`);
+    S.locSmooth = { u_src: gl.getUniformLocation(S.progSmooth, "u_src") };
+    S.postTex = gl.createTexture();
+    S.postSize = [0, 0];
     S.progDilate = makeProgram(gl, DILATE_FRAG, `near dilate`);
     S.locNear = uniformLocations(gl, S.progNear, [
       `u_depth`, `u_cropOff`, `u_cropScale`, `u_res`, `u_cell`, `u_fpxNative`, `u_fmm`,
@@ -1260,11 +1302,37 @@ void main() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
+  function ensurePost(w, h) {
+    const gl = S.gl;
+    if (S.postSize[0] === w && S.postSize[1] === h) return;
+    gl.bindTexture(gl.TEXTURE_2D, S.postTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    S.postSize = [w, h];
+  }
+
+  function smoothPass() {
+    const gl = S.gl, canvas = $("view");
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.useProgram(S.progSmooth);
+    useQuad(S.progSmooth);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, S.postTex);
+    gl.uniform1i(S.locSmooth.u_src, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
   function renderFinal(mode, useLinear, taps, strip = null) {
     const gl = S.gl, canvas = $("view"), m = S.meta;
     const maxblurPx = Math.min(canvas.width, canvas.height) * 0.16;
     if ((mode === 0 || mode === 3) && (!strip || strip.first)) nearPasses(canvas, cropScale(), maxblurPx);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    const toPost = mode === 0;
+    if (toPost) { ensurePost(canvas.width, canvas.height); attachTarget(S.postTex); }
+    else gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.useProgram(S.progFinal);
     useQuad(S.progFinal);
@@ -1327,6 +1395,7 @@ void main() {
     }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (strip) gl.disable(gl.SCISSOR_TEST);
+    if (toPost && !strip) smoothPass();
     if (S.busy) glError(gl, "final render", false);
   }
 
@@ -1346,6 +1415,7 @@ void main() {
       await sleep(IS_PHONE ? 30 : 0);
       if (gl.isContextLost()) throw new Error("GPU がリセットされました");
     }
+    if (effMode === 0) smoothPass();
   }
 
   function render(taps, forExport = false) {
@@ -1358,12 +1428,17 @@ void main() {
     renderFinal(effMode, useLinear, taps);
   }
 
+  // Light while the user is moving a control, full quality once they stop.
+  const REFINE_TAPS = IS_PHONE ? 96 : 192;
+  let refineTimer = 0;
   function requestRender() {
+    clearTimeout(refineTimer);
     if (S.dirty) return;
     S.dirty = true;
     requestAnimationFrame(() => {
       S.dirty = false;
       render(PREVIEW_TAPS);
+      refineTimer = setTimeout(() => { if (!S.busy) render(REFINE_TAPS); }, 350);
     });
   }
 

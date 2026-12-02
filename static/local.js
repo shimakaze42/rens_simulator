@@ -402,8 +402,15 @@ function orderObjects(rel, label, count, w, h) {
     const X0 = Math.max(0, bx0 - pad), Y0 = Math.max(0, by0 - pad);
     const X1 = Math.min(w - 1, bx1 + pad), Y1 = Math.min(h - 1, by1 + pad);
     const sw = X1 - X0 + 1, sh = Y1 - Y0 + 1;
-    const m = new Uint8Array(sw * sh);
+    let m = new Uint8Array(sw * sh);
     for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) if (label[(y + Y0) * w + x + X0] === id) m[y * sw + x] = 1;
+    // Largest connected piece only: SAM's stray fragments would otherwise
+    // become pin-holes of wrong depth.
+    m = largestComponent(m, sw, sh);
+    let mArea = 0;
+    for (let i = 0; i < m.length; i++) mArea += m[i];
+    // A thing, not foliage: reasonably solid within its bounding box.
+    if (mArea < 0.0015 * w * h || mArea / ((bx1 - bx0 + 1) * (by1 - by0 + 1)) < 0.3) continue;
     const inner = erodeDilate(m, sw, sh, 2 * r, false);
     const ring = erodeDilate(m, sw, sh, r * 2, true);
     // Robust plane fit d = a x + b y + c on the interior (two passes, the
@@ -413,6 +420,10 @@ function orderObjects(rel, label, count, w, h) {
       if (inner[y * sw + x]) { xs.push((x + X0) / w); ys.push((y + Y0) / h); ds.push(rel[(y + Y0) * w + x + X0]); }
     }
     if (ds.length < 30 || percentile(ds, 0.5) < 0.03) continue;   // at infinity
+    // One object has one depth (give or take its own relief). A mask whose
+    // interior spans a wide depth range (a bed of plants running from the
+    // front to the back) is not an object to be flattened at its outline.
+    if (percentile(ds, 0.9) - percentile(ds, 0.1) > 0.12) continue;
     let pl = fitPlane(xs, ys, ds);
     const res = ds.map((d, k) => Math.abs(d - (pl[0] * xs[k] + pl[1] * ys[k] + pl[2])));
     const cut = percentile(res, 0.8);
@@ -457,6 +468,30 @@ function orderObjects(rel, label, count, w, h) {
     stats.push({ id, area, encl: +encl.toFixed(2), lift: +lift.toFixed(3) });
   }
   return { rel: out, stats };
+}
+
+function largestComponent(m, w, h) {
+  const lab = new Int32Array(w * h).fill(-1);
+  const stack = new Int32Array(w * h);
+  let best = -1, bestN = 0, cur = 0;
+  for (let s = 0; s < m.length; s++) {
+    if (!m[s] || lab[s] >= 0) continue;
+    let top = 0, n = 0;
+    stack[top++] = s; lab[s] = cur;
+    while (top) {
+      const i = stack[--top]; n++;
+      const x = i % w, y = (i / w) | 0;
+      if (x > 0 && m[i - 1] && lab[i - 1] < 0) { lab[i - 1] = cur; stack[top++] = i - 1; }
+      if (x < w - 1 && m[i + 1] && lab[i + 1] < 0) { lab[i + 1] = cur; stack[top++] = i + 1; }
+      if (y > 0 && m[i - w] && lab[i - w] < 0) { lab[i - w] = cur; stack[top++] = i - w; }
+      if (y < h - 1 && m[i + w] && lab[i + w] < 0) { lab[i + w] = cur; stack[top++] = i + w; }
+    }
+    if (n > bestN) { bestN = n; best = cur; }
+    cur++;
+  }
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < out.length; i++) out[i] = lab[i] === best ? 1 : 0;
+  return out;
 }
 
 function fitPlane(xs, ys, ds) {
