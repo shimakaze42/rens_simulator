@@ -1453,7 +1453,9 @@ void main() {
         // Static hosting (e.g. a free Hugging Face Static Space): analyse
         // the photo on this device.
         $("overlayTitle").textContent = "解析中";
-        const mod = window.LocalPipeline || (await import("./local.js"), window.LocalPipeline);
+        let mod = window.LocalPipeline;
+        for (let i = 0; !mod && i < 100; i++) { await sleep(100); mod = window.LocalPipeline; }
+        if (!mod) { await import("./local.js"); mod = window.LocalPipeline; }
         const r = await mod.analyze(file, (label, p) => {
           $("overlaySub").textContent = label;
           if (p !== undefined) { bar = Math.max(bar, 12 + 80 * p); $("overlayBar").style.width = `${bar}%`; }
