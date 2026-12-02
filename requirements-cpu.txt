@@ -1,0 +1,11 @@
+# CPU-only install (no NVIDIA GPU). Linux/macOS/Windows.
+torch
+torchvision
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+safetensors
+huggingface_hub
+# then, once, for the model package itself:
+#   git clone https://github.com/apple-aiml-research/ml-depth-pro-2.git repo
+#   python -m pip install -e repo

@@ -1,0 +1,14 @@
+*.pyc
+__pycache__/
+data/
+docs_preview_*.jpg
+docs_preview_*.png
+docs_shot_*.png
+probe_depth.*
+repo/
+results/
+server.log
+static/big.jpg
+test_big.jpg
+torch_cache/
+venv/
