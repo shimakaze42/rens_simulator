@@ -126,7 +126,11 @@ void main() {
   vec3 around = srgbToLinear(textureLod(u_src, uv, 4.0).rgb);
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
   float la = dot(around, vec3(0.2126, 0.7152, 0.0722));
-  float compact = smoothstep(0.15, 0.6, l - la);
+  // Compact = much brighter than its ~16 px surroundings AND small: a point
+  // light. A metal watch band or a white collar is bright over a larger area,
+  // so lod 2 (~4 px) must already be near clip for it to count.
+  float l2 = dot(srgbToLinear(textureLod(u_src, uv, 2.0).rgb), vec3(0.2126, 0.7152, 0.0722));
+  float compact = smoothstep(0.15, 0.6, l - la) * (1.0 - smoothstep(0.35, 0.75, l2 - la));
   float gain = 1.0 + u_float * u_highlight * 60.0 * clip * compact;
   // Push toward the light's own hue: clipped channels hide its colour.
   vec3 hue = c / max(m, 1e-3);
@@ -385,7 +389,9 @@ void main() {
       // Recovered highlight energy only matters once it is spread wide; on a
       // barely defocused point (a glint on a coat, snow) the clipped value is
       // what the eye expects, so blend the recovery in with the disc size.
-      sc = mix(min(sc, vec3(1.0)), sc, smoothstep(3.0, 12.0, srad.g));
+      // (6-20 px: a watch face or a sheen on skin near focus keeps its look;
+      // a street light thrown into a large disc gets its energy back.)
+      sc = mix(min(sc, vec3(1.0)), sc, smoothstep(12.0, 36.0, srad.g));
       float sg = sdel >= 0.0 ? 1.0 : -1.0;
       vec3 w = vec3(psf(-o, srad.r, sg, h, er, et),
                     psf(-o, srad.g, sg, h, er, et),
@@ -431,7 +437,10 @@ void main() {
   // out-of-focus areas glow.
   vec3 s1 = origLinear(uvS, u_glowLod);
   vec3 s2 = origLinear(uvS, u_glowLod + 2.0);
-  vec3 hFocus = 0.6 * max(s1 - 0.45, 0.0) + 0.8 * max(s2 - 0.40, 0.0);
+  // In focus, only genuinely bright light sources bloom: a lit watch face or
+  // a white shirt (near clip but not a light) stays crisp. The threshold sits
+  // close to the clip point and the tight term is weak.
+  vec3 hFocus = 0.25 * max(s1 - 0.70, 0.0) + 0.8 * max(s2 - 0.55, 0.0);
   vec3 hVeil = 0.8 * max(min(s2, vec3(1.0)) - 0.40, 0.0);
   col += u_glow * a * a * a * mix(hVeil, hFocus, inFocus) * vec3(1.0, 0.82, 1.06);
 
@@ -1516,7 +1525,11 @@ void main() {
     return S.depthLow[y * S.lowW + x];
   }
 
+  // Where to focus by default: where the phone focused (EXIF SubjectArea),
+  // else the largest face (both found by the server), else the frame centre.
   function autoFocusValue() {
+    const s = S.meta && S.meta.focus_suggest;
+    if (s && isFinite(s.z) && s.z > 0) return s.z;
     const d = dofValuesRegion(0.3, 0.7, 0.3, 0.7);
     if (!d.length) return 3;
     d.sort((a, b) => a - b);

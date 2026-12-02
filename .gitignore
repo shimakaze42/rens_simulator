@@ -12,3 +12,5 @@ static/big.jpg
 test_big.jpg
 torch_cache/
 venv/
+venv
+repo

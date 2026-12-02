@@ -41,6 +41,7 @@ from dataclasses import replace
 
 from depth_pro_2.model import PRESETS, create_model_and_transforms, to_normalized_tensor
 from depth_pro_2.utils import load_rgb
+from edges import focus_point, focus_suggestion, refine_depth
 
 #: Longest side fed to the network. H+ peaks at 4.0 GB of the 6 GB available when a
 #: desktop is also using the card; 1536 buys a little edge detail for 1 GB more.
@@ -322,6 +323,18 @@ def estimate(image_path: Path, side: int) -> dict:
     # shaders hold true inverse depth in 1/m, where CoC is exactly linear.
     inv_full = true_disparity(inv_full, iw, f_px_small)
 
+    # Snap depth edges to the image's own silhouettes (depth trimap + ViTMatte).
+    t2 = time.time()
+    edge_info = {}
+    if os.environ.get("EDGE_REFINE", "1") == "1":
+        try:
+            hint = focus_point(image_path, image)
+            inv_full, edge_info = refine_depth(inv_full, image, hint)
+        except Exception as exc:  # noqa: BLE001 - refinement is best effort
+            print(f"[edges] refinement skipped: {exc}")
+            edge_info = {"error": str(exc)}
+    edge_info["seconds"] = round(time.time() - t2, 2)
+
     # Metres are only for the UI range/percentiles; the stored texture is 1/z.
     depth_full = disparity_to_metres(inv_full)
 
@@ -354,6 +367,8 @@ def estimate(image_path: Path, side: int) -> dict:
             "peak_vram_gb": round(peak, 2),
         },
         "model": MODEL_LABEL,
+        "edges": edge_info,
+        "focus_suggest": focus_suggestion(image_path, image, depth_full),
     }
 
 
@@ -425,7 +440,7 @@ def analyze_with_depth(raw: bytes, depth_raw: bytes, filename: str,
 
 
 def analyze_bytes(raw: bytes, filename: str) -> dict:
-    job_id = hashlib.sha1(raw + b"|v5-guided").hexdigest()[:16]
+    job_id = hashlib.sha1(raw + b"|v7-subject").hexdigest()[:16]
     photo, depth_file, meta_file = job_paths(job_id)
     with GLOBAL_LOCK:
         if meta_file.exists() and photo.exists() and depth_file.exists():

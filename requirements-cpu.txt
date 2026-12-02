@@ -9,3 +9,6 @@ huggingface_hub
 # then, once, for the model package itself:
 #   git clone https://github.com/apple-aiml-research/ml-depth-pro-2.git repo
 #   python -m pip install -e repo
+# edge refinement (ViTMatte) and face-based auto focus
+transformers>=5
+opencv-python-headless<5
