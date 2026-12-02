@@ -582,3 +582,5 @@ input[type="range"]:disabled { opacity: .35; cursor: default; }
 /* monochrome: native controls and stray tints */
 input[type="checkbox"] { accent-color: #e6e6e6; }
 ::selection { background: rgba(255, 255, 255, .25); }
+.log-row { justify-content: center; margin-top: 8px; }
+.log-row .btn { font-size: 11px; color: #8a8a8a; }

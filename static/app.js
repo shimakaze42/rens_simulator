@@ -788,9 +788,11 @@ void main() {
     const canvas = $("view");
     canvas.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
+      console.warn("webglcontextlost");
       overlay(true, "GPU を復帰しています", "少し待ってください", 50);
     });
     canvas.addEventListener("webglcontextrestored", () => {
+      console.warn("webglcontextrestored");
       try {
         S.targets = null;
         initGL();
@@ -1332,6 +1334,7 @@ void main() {
   // draw of the lens gather can exceed the phone GPU's watchdog, which resets
   // the GPU (blank photo) and then kills the tab.
   async function renderStrips(taps) {
+    console.info("export", $("view").width, $("view").height, "taps", taps);
     const gl = S.gl, canvas = $("view");
     const effMode = S.mode;
     const useLinear = S.linearOK && effMode !== 2;
@@ -1516,11 +1519,14 @@ void main() {
         let mod = window.LocalPipeline;
         for (let i = 0; !mod && i < 100; i++) { await sleep(100); mod = window.LocalPipeline; }
         if (!mod) { await import("./local.js"); mod = window.LocalPipeline; }
+        console.info("analyze start", file.name, file.type, file.size);
         const r = await mod.analyze(file, (label, p) => {
+          if ($("overlaySub").textContent !== label) console.info("stage", label);
           $("overlaySub").textContent = label;
           if (p !== undefined) { bar = Math.max(bar, 12 + 80 * p); $("overlayBar").style.width = `${bar}%`; }
         });
         meta = r.meta; bmp = r.photo; depthBuf = r.depth; matteBmp = r.matte;
+        console.info("analyze done", meta.width, meta.height, meta.model, `${meta.total_seconds.toFixed(1)}s`);
       } else {
       // Warm the model first: the first run may still be downloading 3.5 GB.
       await warmup();
@@ -1867,6 +1873,23 @@ void main() {
     });
 
     $("exportBtn").onclick = exportPhoto;
+    $("copyLog").onclick = async () => {
+      const gl = S.gl;
+      const dbg = gl && gl.getExtension("WEBGL_debug_renderer_info");
+      if (window.RLog) RLog.log("gpu", dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : "?",
+        "canvas", $("view").width, $("view").height, "meta", S.meta && { w: S.meta.width, h: S.meta.height, model: S.meta.model });
+      const text = window.RLog ? RLog.text() : "(no log)";
+      try { await navigator.clipboard.writeText(text); $("copyLog").textContent = "コピーしました"; }
+      catch {
+        // Clipboard blocked (e.g. inside an iframe): show it for manual copy.
+        const ta = document.createElement("textarea");
+        ta.value = text; ta.style.cssText = "position:fixed;inset:10%;z-index:99;font-size:11px";
+        document.body.appendChild(ta); ta.select();
+        ta.addEventListener("blur", () => ta.remove());
+      }
+      setTimeout(() => { $("copyLog").textContent = "ログをコピー"; }, 2000);
+    };
+    $("clearLog").onclick = () => { if (window.RLog) RLog.clear(); };
     $("saveDepth").onclick = exportDepth;
 
     $("view").addEventListener("click", (e) => {
@@ -2064,6 +2087,12 @@ void main() {
 
   initGL();
   watchContext();
+  // Installed-app support (offline cache). Only on static hosting.
+  if ("serviceWorker" in navigator && location.protocol === "https:") {
+    hasServer().then((srv) => {
+      if (!srv) navigator.serviceWorker.register("sw.js").catch((e) => console.warn("sw", e));
+    });
+  }
   window.__S = S; // debug handle for tools/ (headless checks)
   buildCharUI();
   wire();

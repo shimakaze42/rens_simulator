@@ -5,7 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="theme-color" content="#0b0b0b" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black" />
+<meta name="apple-mobile-web-app-title" content="Noctilux" />
+<link rel="manifest" href="manifest.webmanifest" />
+<link rel="apple-touch-icon" href="apple-touch-icon.png" />
 <title>Noctilux Studio · Depth of Field Studio</title>
+<script src="log.js"></script>
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -195,6 +200,10 @@
         </div>
       </div>
       <button class="btn primary wide" id="exportBtn" disabled>保存</button>
+      <div class="row log-row">
+        <button class="btn small ghost" id="copyLog">ログをコピー</button>
+        <button class="btn small ghost" id="clearLog">ログを消去</button>
+      </div>
       <p class="hint" id="exportHint">Full resolution, rendered in your browser.</p>
     </footer>
   </aside>

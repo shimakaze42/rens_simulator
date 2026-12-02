@@ -1,0 +1,14 @@
+{
+  "name": "Noctilux 50/0.95",
+  "short_name": "Noctilux",
+  "description": "Leica Noctilux-M 50mm f/0.95 の開放描写を写真に合成（端末内処理）",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0a0a0a",
+  "theme_color": "#0a0a0a",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
