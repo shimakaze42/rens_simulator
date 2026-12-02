@@ -785,6 +785,7 @@ input[type="checkbox"] { accent-color: #e6e6e6; }
           <output class="readout" id="highlightOut">0.50</output>
         </div>
         <input type="range" id="highlight" min="0" max="100" value="50" />
+        <label class="row hint"><input type="checkbox" id="objToggle" /> 物体ごとの前後関係を推定（精度↑・メモリを多く使う。次の写真から有効）</label>
         <label class="row hint"><input type="checkbox" id="cropToggle" /> 焦点距離の画角に切り出す（iPhone 2x撮影なら不要）</label>
       </section>
 
@@ -1468,7 +1469,13 @@ async function analyzeOnce(file, progress) {
 
   // Object-level depth and ordering (see orderObjects).
   let objInfo = { count: 0 };
-  if (!window.NO_OBJ) try {
+  // Object segmentation needs a few hundred MB while it runs: off by
+  // default on phones (it ended the tab on an iPhone 12 Pro), on elsewhere.
+  // The "物体ごとの前後関係" switch in the panel overrides this.
+  const objPref = localStorage.getItem("rens_objects");
+  const useObjects = !window.NO_OBJ && (objPref !== null ? objPref === "1" : !IS_PHONE);
+  if (!useObjects) console.info("objects off");
+  if (useObjects) try {
     await getSamModel(T, progress);
     progress("物体を認識中", 0.62);
     const seg = await segmentObjects(T, raw, dw, dh, progress);
@@ -3591,6 +3598,14 @@ void main() {
 
     $("presetNocti").onclick = () => applyPreset("noctilux");
     $("presetNeutral").onclick = () => applyPreset("neutral");
+    {
+      const phone = /iPhone|iPad|Android/.test(navigator.userAgent);
+      const pref = localStorage.getItem("rens_objects");
+      $("objToggle").checked = pref !== null ? pref === "1" : !phone;
+      $("objToggle").addEventListener("change", (e) => {
+        localStorage.setItem("rens_objects", e.target.checked ? "1" : "0");
+      });
+    }
     $("cropToggle").addEventListener("change", (e) => {
       S.crop = e.target.checked;
       updateFocusUI();
