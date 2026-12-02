@@ -892,40 +892,60 @@ async function device() {
   return "wasm";
 }
 
-async function loadModels(progress) {
-  const T = await lib();
-  const dev = await device();
-  const cb = (label) => (p) => {
-    if (p.status === "progress" && p.total) progress(label, p.loaded / p.total);
-  };
+// Models are loaded one at a time, right before use, and on phones released
+// right after: holding the depth, segmentation and matting networks at once
+// is more than Safari/Chrome on an iPhone will give one tab.
+const cbFor = (progress) => (label) => (p) => {
+  if (p.status === "progress" && p.total) progress(label, p.loaded / p.total);
+};
+
+async function getDepthModel(T, dev, progress) {
   if (!depthModel) {
     progress("深度モデルを読み込み中（初回のみ約50MB）", 0);
     depthModel = {
       processor: await T.AutoProcessor.from_pretrained(DEPTH_MODEL),
       model: await T.AutoModel.from_pretrained(DEPTH_MODEL, {
-        device: dev, dtype: dev === "webgpu" ? "fp16" : "q8", progress_callback: cb("深度モデル"),
+        device: dev, dtype: dev === "webgpu" ? "fp16" : "q8", progress_callback: cbFor(progress)("深度モデル"),
       }),
     };
   }
+  return depthModel;
+}
+
+async function getSamModel(T, progress) {
   if (!samModel) {
     progress("物体認識モデルを読み込み中（初回のみ約14MB）", 0);
     samModel = {
       processor: await T.AutoProcessor.from_pretrained(SAM_MODEL),
       model: await T.SamModel.from_pretrained(SAM_MODEL, {
-        device: "wasm", dtype: "q8", progress_callback: cb("物体認識モデル"),
+        device: "wasm", dtype: "q8", progress_callback: cbFor(progress)("物体認識モデル"),
       }),
     };
   }
+  return samModel;
+}
+
+async function getMatteModel(T, dev, progress) {
   if (!matteModel) {
     progress("切り抜きモデルを読み込み中（初回のみ約13MB）", 0);
     matteModel = {
       processor: await T.AutoProcessor.from_pretrained(MATTE_MODEL),
       model: await T.AutoModel.from_pretrained(MATTE_MODEL, {
-        device: dev, dtype: dev === "webgpu" ? "fp16" : "fp32", progress_callback: cb("切り抜きモデル"),
+        device: dev, dtype: dev === "webgpu" ? "fp16" : "fp32", progress_callback: cbFor(progress)("切り抜きモデル"),
       }),
     };
   }
-  return { T, dev };
+  return matteModel;
+}
+
+async function release(which) {
+  if (!IS_PHONE) return;
+  const m = { depth: depthModel, sam: samModel, matte: matteModel }[which];
+  if (m) { try { await m.model.dispose(); } catch { /* ignore */ } }
+  if (which === "depth") depthModel = null;
+  if (which === "sam") samModel = null;
+  if (which === "matte") matteModel = null;
+  console.info("released", which);
 }
 
 // ------------------------------------------------------------------ EXIF
@@ -1389,7 +1409,8 @@ async function analyzeOnce(file, progress) {
   photo.getContext("2d").drawImage(bmp, 0, 0, W, H);
   if (bmp.close) bmp.close();
 
-  const { T, dev } = await loadModels(progress);
+  const T = await lib();
+  const dev = await device();
 
   // Work image for the networks and the guide.
   const dk = Math.min(1, DEPTH_SIDE / Math.max(W, H));
@@ -1405,20 +1426,28 @@ async function analyzeOnce(file, progress) {
   // Inference size (multiple of 14). 518 is the model's training size;
   // larger keeps more separation between small things (leaves, stems).
   const DSIZE = window.DEPTH_INFER || 518;
+  await getDepthModel(T, dev, progress);
+  progress("深度を推定中", 0.3);
   depthModel.processor.image_processor.size = { height: DSIZE, width: DSIZE };
   const dIn = await depthModel.processor(raw);
   const { predicted_depth } = await depthModel.model(dIn);
-  const dd = predicted_depth.dims;   // [1, h, w] or [h, w]
-  const ph = dd[dd.length - 2], pw = dd[dd.length - 1];
-  const disp = resizeFloat(Float32Array.from(predicted_depth.data), pw, ph, dw, dh);
+  const depthData = Float32Array.from(predicted_depth.data);
+  const pdims = predicted_depth.dims.slice();
+  if (predicted_depth.dispose) predicted_depth.dispose();
+  await release("depth");
+  const ph = pdims[pdims.length - 2], pw = pdims[pdims.length - 1];   // [1, h, w] or [h, w]
+  const disp = resizeFloat(depthData, pw, ph, dw, dh);
   const depthSeconds = (performance.now() - tD) / 1000;
 
+  await getMatteModel(T, dev, progress);
   progress("人物を切り抜き中", 0.6);
   const mIn = await matteModel.processor(raw);
   const mOut = await matteModel.model({ input: mIn.pixel_values });
   const mt = mOut.output || Object.values(mOut)[0];
   const md = mt.dims;
   let matte = resizeFloat(Float32Array.from(mt.data), md[md.length - 1], md[md.length - 2], dw, dh);
+  if (mt.dispose) mt.dispose();
+  await release("matte");
   for (let i = 0; i < matte.length; i++) matte[i] = Math.min(1, Math.max(0, matte[i]));
   let mMean = 0;
   for (let i = 0; i < matte.length; i++) mMean += matte[i];
@@ -1440,8 +1469,10 @@ async function analyzeOnce(file, progress) {
   // Object-level depth and ordering (see orderObjects).
   let objInfo = { count: 0 };
   if (!window.NO_OBJ) try {
+    await getSamModel(T, progress);
     progress("物体を認識中", 0.62);
     const seg = await segmentObjects(T, raw, dw, dh, progress);
+    await release("sam");
     const tO = performance.now();
     const ord = orderObjects(rel, seg.label, seg.count, dw, dh);
     console.info("ordering", `${((performance.now() - tO) / 1000).toFixed(1)}s`);
@@ -1450,6 +1481,7 @@ async function analyzeOnce(file, progress) {
     objInfo = { count: seg.count, fixed: ord.stats.filter((s) => s.lift > 0).length };
     console.info("objects", seg.count, "moved forward", objInfo.fixed);
   } catch (err) {
+    await release("sam");
     console.warn("object ordering skipped", err);
   }
 
